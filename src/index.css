@@ -1,0 +1,86 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Space Grotesk", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:root {
+  --surface-canvas: oklch(13.5% 0.007 265);
+  --surface-dock: oklch(16.5% 0.008 265);
+  --surface-control: oklch(21% 0.009 265);
+  --border-hairline: oklch(27% 0.010 265);
+  --ink-primary: oklch(94% 0.008 85);
+  --ink-muted: oklch(66% 0.010 265);
+  --accent-signal: oklch(80% 0.165 78);
+  --accent-gizmo: oklch(78% 0.135 205);
+  --accent-valid: oklch(79% 0.150 158);
+}
+
+html, body, #root {
+  width: 100%;
+  height: 100%;
+  height: 100dvh;
+  min-height: 100dvh;
+  margin: 0;
+  padding: 0;
+  background: var(--surface-canvas);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  overscroll-behavior: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-mono, code, kbd {
+  font-variant-numeric: tabular-nums;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 1px solid var(--accent-signal);
+  outline-offset: 1px;
+}
+
+canvas {
+  touch-action: none !important;
+  -webkit-user-select: none;
+  user-select: none;
+  display: block;
+}
+
+@media (pointer: coarse) {
+  .touch-target {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .touch-target-y {
+    min-height: 44px;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-hairline);
+  border-radius: 2px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-muted);
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
