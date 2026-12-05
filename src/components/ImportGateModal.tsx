@@ -4,6 +4,7 @@ import { Canvas } from '@react-three/fiber';
 import { Center, GizmoHelper, GizmoViewport, Grid, OrbitControls, PivotControls, Resize } from '@react-three/drei';
 import { Check, Code2, Cpu, Play, RotateCcw, RotateCw, Ruler, X } from 'lucide-react';
 import type { ImportGateConfig } from '../engine/vehicleSpecs';
+import { hasImportReview, nativeQuarterTurns, type ImportReview } from '../engine/nativeImportGate';
 import { GARAGE_PROCEDURAL_IMPORT_PRESETS } from '../engine/paintSegmenter';
 
 export type ImportGateModalConfig = ImportGateConfig;
@@ -12,9 +13,11 @@ interface ImportGateModalProps {
   config: ImportGateModalConfig | null;
   previewRoot: THREE.Object3D | null;
   onSelectStarter?: (presetId: string) => void;
-  onDriveNativeKhr?: () => void;
+  onDriveNativeKhr?: (review: ImportReview) => void;
+  nativeBusy?: boolean;
+  nativeError?: string | null;
   onCancel: () => void;
-  onConfirm: (opts: {
+  onConfirm: (opts: ImportReview & {
     rotDeg: [number, number, number];
     targetLengthM: number;
     useOriginalUv: boolean;
@@ -135,12 +138,25 @@ const ImportPreviewScene: React.FC<{
 };
 
 export const ImportGateModal: React.FC<ImportGateModalProps> = ({
-  config, previewRoot, onSelectStarter, onDriveNativeKhr, onCancel, onConfirm,
+  config, previewRoot, onSelectStarter, onDriveNativeKhr, nativeBusy, nativeError, onCancel, onConfirm,
 }) => {
   const [rotDeg, setRotDeg] = useState<[number, number, number]>(config?.rotDeg ?? [0, 0, 0]);
   const [targetLengthM, setTargetLengthM] = useState<number>(config?.targetLengthM ?? 4.55);
   const [useOriginalUv, setUseOriginalUv] = useState<boolean>(config?.useOriginalUv ?? true);
   const [maxTargetTris, setMaxTargetTris] = useState<number>(config?.maxTargetTris ?? 0);
+  const [orientationConfirmed, setOrientationConfirmed] = useState(false);
+  const [sizeConfirmed, setSizeConfirmed] = useState(false);
+  const changeRotation = (value: [number, number, number]) => {
+    if (nativeBusy) return;
+    setRotDeg(value);
+    setOrientationConfirmed(false);
+    setSizeConfirmed(false);
+  };
+  const changeSize = (value: number) => {
+    if (nativeBusy) return;
+    setTargetLengthM(value);
+    setSizeConfirmed(false);
+  };
 
   useEffect(() => {
     if (!config) return;
@@ -148,25 +164,43 @@ export const ImportGateModal: React.FC<ImportGateModalProps> = ({
     setTargetLengthM(config.targetLengthM);
     setUseOriginalUv(config.useOriginalUv);
     setMaxTargetTris(config.maxTargetTris ?? 0);
+    setOrientationConfirmed(false);
+    setSizeConfirmed(false);
   }, [config]);
 
   const previewDims = useMemo(() => {
     if (!config) return [0, 0, 0];
-    const [rx, ry, rz] = config.rawSizeM;
-    const swapped = Math.abs(Math.round(rotDeg[1] / 90) % 2) === 1;
-    const w = swapped ? rz : rx, l = swapped ? rx : rz;
-    const s = targetLengthM / Math.max(w, l, 1e-4);
-    return [Math.round(w * s * 100) / 100, Math.round(ry * s * 100) / 100, Math.round(l * s * 100) / 100];
-  }, [config, rotDeg, targetLengthM]);
+    const box = new THREE.Box3();
+    if (previewRoot) {
+      previewRoot.updateMatrixWorld(true);
+      const matrix = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(...rotDeg.map(THREE.MathUtils.degToRad) as [number, number, number]));
+      const objectToOriented = new THREE.Matrix4(), localBounds = new THREE.Box3();
+      previewRoot.traverse((object) => {
+        if (!(object instanceof THREE.Mesh)) return;
+        if (!object.geometry.boundingBox) object.geometry.computeBoundingBox();
+        if (!object.geometry.boundingBox) return;
+        objectToOriented.multiplyMatrices(matrix, object.matrixWorld);
+        box.union(localBounds.copy(object.geometry.boundingBox).applyMatrix4(objectToOriented));
+      });
+    }
+    const [w, h, l] = box.isEmpty() ? config.rawSizeM : box.getSize(new THREE.Vector3()).toArray();
+    const nativeScale = config.hasNativeKhr && targetLengthM === config.targetLengthM;
+    const s = nativeScale ? 1 : targetLengthM / Math.max(w, l, 1e-4);
+    return [w, h, l].map((v) => Math.round(v * s * 100) / 100);
+  }, [config, previewRoot, rotDeg, targetLengthM]);
 
   if (!config) return null;
 
-  const nativeLen = Math.max(0.05, Math.round(Math.max(config.rawSizeM[0], config.rawSizeM[2]) * 100) / 100);
-  const presets = [{ label: `Native (${nativeLen}m)`, m: nativeLen }, ...GROUND_PRESETS];
+  const nativeLen = config.hasNativeKhr ? config.targetLengthM : Math.max(0.05, Math.round(Math.max(config.rawSizeM[0], config.rawSizeM[2]) * 100) / 100);
+  const presets = [{ label: `Native (${nativeLen.toFixed(2)} m)`, m: nativeLen }, ...GROUND_PRESETS];
   const sliderMax = Math.max(8.0, targetLengthM);
   const rawTris = config.rawTriCount;
   const willDecimate = maxTargetTris > 0 && rawTris !== undefined && rawTris > maxTargetTris;
   const starterList = GARAGE_PROCEDURAL_IMPORT_PRESETS;
+  const needsReview = config.rawBuffer.byteLength > 0;
+  const review = { rotDeg, targetLengthM, orientationConfirmed, sizeConfirmed };
+  const reviewed = !needsReview || hasImportReview(review);
+  const nativeRotation = nativeQuarterTurns(rotDeg);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--surface-canvas)]/84 p-3">
@@ -187,7 +221,7 @@ export const ImportGateModal: React.FC<ImportGateModalProps> = ({
           <div className="relative min-h-[240px] md:min-h-[380px] bg-[#0c0d11] border-b md:border-b-0 md:border-r border-zinc-800">
             {previewRoot ? (
               <Canvas dpr={[1, 2]} camera={{ position: [3.2, 2.2, 4.4], fov: 38, near: 0.01, far: 1000 }}>
-                <ImportPreviewScene sourceRoot={previewRoot} rotDeg={rotDeg} onRotDegChange={setRotDeg} />
+                <ImportPreviewScene sourceRoot={previewRoot} rotDeg={rotDeg} onRotDegChange={nativeBusy ? () => {} : changeRotation} />
               </Canvas>
             ) : (
               <div className="w-full h-full flex items-center justify-center text-xs text-zinc-500">No 3D preview</div>
@@ -234,13 +268,13 @@ export const ImportGateModal: React.FC<ImportGateModalProps> = ({
               <div className="flex items-center justify-between gap-1">
                 <span className="font-medium text-zinc-300">1. Orient (+Z Forward, +Y Up)</span>
                 <div className="flex items-center gap-1">
-                  <button type="button" onClick={() => setRotDeg([rotDeg[0], (rotDeg[1] + 90) % 360, rotDeg[2]])} className="touch-target inline-flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer">
+                  <button type="button" onClick={() => changeRotation([rotDeg[0], (rotDeg[1] + 90) % 360, rotDeg[2]])} className="touch-target inline-flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer">
                     <RotateCw className="w-3 h-3" /> +90°
                   </button>
-                  <button type="button" onClick={() => setRotDeg([rotDeg[0], (rotDeg[1] + 180) % 360, rotDeg[2]])} className="touch-target inline-flex items-center px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer">
+                  <button type="button" onClick={() => changeRotation([rotDeg[0], (rotDeg[1] + 180) % 360, rotDeg[2]])} className="touch-target inline-flex items-center px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer">
                     180°
                   </button>
-                  <button type="button" onClick={() => setRotDeg([0, 0, 0])} className="touch-target inline-flex items-center p-1 rounded bg-zinc-900 hover:bg-zinc-800 text-zinc-400 cursor-pointer" title="Reset rotation">
+                  <button type="button" onClick={() => changeRotation([0, 0, 0])} className="touch-target inline-flex items-center p-1 rounded bg-zinc-900 hover:bg-zinc-800 text-zinc-400 cursor-pointer" title="Reset rotation">
                     <RotateCcw className="w-3 h-3" />
                   </button>
                 </div>
@@ -251,7 +285,7 @@ export const ImportGateModal: React.FC<ImportGateModalProps> = ({
                     <span className="font-mono text-zinc-400">{axis}°</span>
                     <input
                       type="number" step={15} value={rotDeg[i]}
-                      onChange={(e) => { const next: [number, number, number] = [...rotDeg]; next[i] = Number(e.target.value) || 0; setRotDeg(next); }}
+                      onChange={(e) => { const next: [number, number, number] = [...rotDeg]; next[i] = Number(e.target.value) || 0; changeRotation(next); }}
                       className="w-full bg-transparent text-zinc-100 font-mono focus:outline-none"
                     />
                   </label>
@@ -264,10 +298,10 @@ export const ImportGateModal: React.FC<ImportGateModalProps> = ({
                 <span className="font-medium text-zinc-300">2. Size (SI Meters)</span>
                 <span className="font-mono text-amber-300 whitespace-nowrap">{targetLengthM.toFixed(2)} m</span>
               </div>
-              <input type="range" min={0.05} max={sliderMax} step={0.05} value={targetLengthM} onChange={(e) => setTargetLengthM(Number(e.target.value))} className="w-full accent-amber-400" />
+              <input type="range" min={0.05} max={sliderMax} step={0.05} value={targetLengthM} onChange={(e) => changeSize(Number(e.target.value))} className="w-full accent-amber-400" />
               <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pb-0.5">
                 {presets.map((p) => (
-                  <button key={p.label} type="button" onClick={() => setTargetLengthM(p.m)} className={`touch-target inline-flex items-center justify-center px-2 py-0.5 rounded border text-[11px] whitespace-nowrap shrink-0 cursor-pointer ${Math.abs(targetLengthM - p.m) < 0.03 ? 'bg-amber-400/20 border-amber-400 text-amber-200 font-medium' : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'}`}>{p.label}</button>
+                  <button key={p.label} type="button" onClick={() => changeSize(p.m)} className={`touch-target inline-flex items-center justify-center px-2 py-0.5 rounded border text-[11px] whitespace-nowrap shrink-0 cursor-pointer ${Math.abs(targetLengthM - p.m) < 0.03 ? 'bg-amber-400/20 border-amber-400 text-amber-200 font-medium' : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'}`}>{p.label}</button>
                 ))}
               </div>
             </div>
@@ -303,6 +337,23 @@ export const ImportGateModal: React.FC<ImportGateModalProps> = ({
               </div>
             </div>
 
+            {needsReview && (
+              <fieldset disabled={nativeBusy} className="space-y-2 border-t border-zinc-800 pt-2">
+                <legend className="sr-only">Import checks</legend>
+                <label className="flex items-center gap-2 text-zinc-200">
+                  <input type="checkbox" className="accent-cyan-400" checked={orientationConfirmed} onChange={(e) => setOrientationConfirmed(e.target.checked)} />
+                  Front is +Z and up is +Y
+                </label>
+                <label className="flex items-center gap-2 text-zinc-200">
+                  <input type="checkbox" className="accent-cyan-400" checked={sizeConfirmed} onChange={(e) => setSizeConfirmed(e.target.checked)} />
+                  The dimensions in meters are correct
+                </label>
+              </fieldset>
+            )}
+            {config.hasNativeKhr && onDriveNativeKhr && (
+              <p className="text-zinc-400">Drive keeps the native rig and its tune. Use 90° increments to turn a rigged vehicle. Mesh detail and UV options apply only to Bake.</p>
+            )}
+            {nativeError && <p role="alert" className="text-amber-300">{nativeError}</p>}
             <div className="flex items-center justify-between flex-wrap gap-2 pt-2 border-t border-zinc-800">
               <label className="touch-target-y inline-flex items-center gap-1.5 text-zinc-300 whitespace-nowrap cursor-pointer">
                 <input type="checkbox" checked={useOriginalUv} onChange={(e) => setUseOriginalUv(e.target.checked)} className="accent-cyan-400" />
@@ -313,17 +364,19 @@ export const ImportGateModal: React.FC<ImportGateModalProps> = ({
                 {config.hasNativeKhr && onDriveNativeKhr && (
                   <button
                     type="button"
-                    onClick={onDriveNativeKhr}
-                    className="touch-target inline-flex items-center justify-center gap-1 px-3 py-1 rounded-md bg-emerald-400 hover:bg-emerald-300 text-zinc-950 font-semibold whitespace-nowrap cursor-pointer"
+                    disabled={!reviewed || !nativeRotation || nativeBusy}
+                    onClick={() => onDriveNativeKhr(review)}
+                    className="touch-target inline-flex items-center justify-center gap-1 px-3 py-1 rounded-md bg-emerald-400 hover:bg-emerald-300 text-zinc-950 font-semibold whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                     title={`Mount native KHR_physics_rigid_bodies + ecctrl bundle directly (${config.nativeWheelCount ?? 0} wheels · ${config.nativeJointCount ?? 0} joints)`}
                   >
-                    <Play className="w-3.5 h-3.5" /> Drive Native KHR ({config.nativeWheelCount ?? 0}W{config.nativeJointCount ? ` · ${config.nativeJointCount}J` : ''})
+                    <Play className="w-3.5 h-3.5" /> {nativeBusy ? 'Preparing rig…' : 'Drive in TestPad'}
                   </button>
                 )}
                 <button
                   type="button"
-                  onClick={() => onConfirm({ rotDeg, targetLengthM, useOriginalUv, maxTargetTris })}
-                  className="touch-target inline-flex items-center justify-center gap-1 px-3.5 py-1 rounded-md bg-amber-400 hover:bg-amber-300 text-zinc-950 font-semibold whitespace-nowrap cursor-pointer"
+                  disabled={!reviewed || nativeBusy}
+                  onClick={() => onConfirm({ ...review, useOriginalUv, maxTargetTris })}
+                  className="touch-target inline-flex items-center justify-center gap-1 px-3.5 py-1 rounded-md bg-amber-400 hover:bg-amber-300 text-zinc-950 font-semibold whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <Check className="w-3.5 h-3.5" /> Confirm &amp; Bake
                 </button>

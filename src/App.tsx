@@ -14,10 +14,11 @@ const TuneLutModal = React.lazy(() => import('./components/TuneLutModal').then((
 import { isDefaultKolmogorovTune, resolveLoadoutFromUrlToken } from './engine/kolmogorovTune';
 import {
   buildPaintSessionFromObject, buildProceduralImportStarter, ensureSemanticPart, ingestUniversalGarageFile,
-  isolatePaintPart, mergePaintParts, pickDistinctPartColor, redoPaint, rotatePaintSession,
+  isolatePaintPart, mergePaintParts, pickDistinctPartColor, redoPaint, rotatePaintSession, tryLoadNativeKhrVehicleBundle,
   setPaintDisplayMode, syncPaintColors, undoPaint,
   UNIVERSAL_CAD_ACCEPT, type PaintableMeshSession, type QuickCutTargetSpec, type UniversalCadImportResult,
 } from './engine/paintSegmenter';
+import { hasImportReview, hasSameNativeRig, prepareNativeGlb, type ImportReview } from './engine/nativeImportGate';
 import { autoSegmentUncutVehicle, compilePaintSessionToVehicleRig } from './engine/paintVehicleRig';
 import { compileTracedShellToVehicleRig, RING_SEQUENCE } from './engine/shellTracer';
 import { GarageScene, type PaintToolMode } from './components/GarageScene';
@@ -143,6 +144,9 @@ export default function App() {
   const [statusMessage, setStatusMessage] = useState<string | null>(null), [dragOver, setDragOver] = useState(false);
   const dragDepthRef = useRef(0);
   const [importGate, setImportGate] = useState<(ImportGateModalConfig & { targetMode: 'paint' | 'trace' }) | null>(null);
+  const nativeGateOperation = useRef<object | null>(null);
+  const [nativeGateBusy, setNativeGateBusy] = useState(false);
+  const [nativeGateError, setNativeGateError] = useState<string | null>(null);
   const parsedImportRootRef = useRef<THREE.Group | null>(null), paintSessionRef = useRef<PaintableMeshSession | null>(null);
   const [paintVersion, setPaintVersion] = useState(0);
   const [paintTool, setPaintTool] = useState<PaintToolMode>('knife');
@@ -151,6 +155,7 @@ export default function App() {
   const [activePaintPartId, setActivePaintPartId] = useState(1), [brushRadiusM, setBrushRadiusM] = useState(0.28);
 
   useEffect(() => () => {
+    nativeGateOperation.current = null;
     paintSessionRef.current?.dispose();
     disposeObjectTree(parsedImportRootRef.current);
     if (pendingNativeKhrRef.current && pendingNativeKhrRef.current.bundle !== nativeKhrCarRef.current?.bundle) {
@@ -362,13 +367,15 @@ export default function App() {
     );
   }, []);
 
+  const resetNativeGate = useCallback(() => {
+    nativeGateOperation.current = null;
+    setNativeGateBusy(false);
+    setNativeGateError(null);
+  }, []);
+
   const applyIngestedToGate = useCallback((res: UniversalCadImportResult, targetMode: 'paint' | 'trace' | 'test') => {
     clearPendingNativeKhr();
-    if (targetMode === 'test' && res.nativeKhrBundle) {
-      disposeObjectTree(res.root);
-      mountNativeKhrCar({ bundle: res.nativeKhrBundle, rawBuffer: res.rawBuffer, fileName: res.fileName });
-      return;
-    }
+    resetNativeGate();
     if (parsedImportRootRef.current && parsedImportRootRef.current !== res.root) {
       disposeObjectTree(parsedImportRootRef.current);
     }
@@ -401,24 +408,51 @@ export default function App() {
       nativeJointCount,
       targetMode: gateTarget,
     });
-  }, [clearPendingNativeKhr, mountNativeKhrCar]);
+  }, [clearPendingNativeKhr, resetNativeGate]);
 
   const closeImportGate = useCallback(() => {
+    resetNativeGate();
     clearPendingNativeKhr();
     disposeObjectTree(parsedImportRootRef.current);
     parsedImportRootRef.current = null;
     setImportGate(null);
-  }, [clearPendingNativeKhr]);
+  }, [clearPendingNativeKhr, resetNativeGate]);
 
-  const handleDriveNativeKhr = useCallback(() => {
+  const handleDriveNativeKhr = useCallback(async (review: ImportReview) => {
     const pending = pendingNativeKhrRef.current;
-    if (!pending) return;
-    pendingNativeKhrRef.current = null;
-    disposeObjectTree(parsedImportRootRef.current);
-    parsedImportRootRef.current = null;
-    setImportGate(null);
-    mountNativeKhrCar(pending);
-  }, [mountNativeKhrCar]);
+    if (!pending || !importGate || pending.rawBuffer !== importGate.rawBuffer || nativeGateOperation.current) return;
+    const operation = {};
+    nativeGateOperation.current = operation;
+    setNativeGateBusy(true);
+    setNativeGateError(null);
+    let normalized: KhrAssetBundle | null = null;
+    try {
+      const rawBuffer = prepareNativeGlb(pending.rawBuffer, importGate.targetLengthM, review);
+      if (rawBuffer !== pending.rawBuffer) {
+        normalized = await tryLoadNativeKhrVehicleBundle(rawBuffer);
+        if (nativeGateOperation.current !== operation || pendingNativeKhrRef.current !== pending) return;
+        if (!normalized || !hasSameNativeRig(pending.bundle, normalized)) {
+          throw new Error('The new orientation or size did not preserve the complete rig. The source file is unchanged.');
+        }
+      }
+      const bundle = normalized ?? pending.bundle;
+      if (normalized) disposeKhrBundle(pending.bundle);
+      normalized = null;
+      pendingNativeKhrRef.current = null;
+      disposeObjectTree(parsedImportRootRef.current);
+      parsedImportRootRef.current = null;
+      setImportGate(null);
+      mountNativeKhrCar({ ...pending, bundle, rawBuffer });
+    } catch (err) {
+      if (nativeGateOperation.current === operation) setNativeGateError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (normalized) disposeKhrBundle(normalized);
+      if (nativeGateOperation.current === operation) {
+        nativeGateOperation.current = null;
+        setNativeGateBusy(false);
+      }
+    }
+  }, [importGate, mountNativeKhrCar]);
 
   const loadProceduralIntoPainter = useCallback(() => {
     paintSessionRef.current?.dispose();
@@ -462,8 +496,8 @@ export default function App() {
     catch (err) { setStatusMessage(`Starter error: ${String(err)}`); }
   }, [applyIngestedToGate]);
 
-  const handleConfirmImportGate = useCallback(async (opts: { rotDeg: [number, number, number]; targetLengthM: number; useOriginalUv: boolean; maxTargetTris: number }) => {
-    if (!importGate) return;
+  const handleConfirmImportGate = useCallback(async (opts: ImportReview & { rotDeg: [number, number, number]; useOriginalUv: boolean; maxTargetTris: number }) => {
+    if (!importGate || nativeGateOperation.current || (importGate.rawBuffer.byteLength > 0 && !hasImportReview(opts))) return;
     clearPendingNativeKhr();
     try {
       const root = parsedImportRootRef.current ?? (await ingestUniversalGarageFile({ name: importGate.fileName, data: importGate.rawBuffer })).root;
@@ -884,6 +918,8 @@ export default function App() {
         previewRoot={parsedImportRootRef.current}
         onSelectStarter={(pid) => { if (importGate) applyIngestedToGate(buildProceduralImportStarter(pid), importGate.targetMode); }}
         onDriveNativeKhr={importGate?.hasNativeKhr ? handleDriveNativeKhr : undefined}
+        nativeBusy={nativeGateBusy}
+        nativeError={nativeGateError}
         onCancel={closeImportGate}
         onConfirm={handleConfirmImportGate}
       />
