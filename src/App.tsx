@@ -123,7 +123,7 @@ export default function App() {
   const pendingArenaSpliceRef = useRef<string | null>(null);
   const [groundOffsets, setGroundOffsets] = useState<PartOffsetMap>({});
   const [selectedPartName, setSelectedPartName] = useState<string | null>(null);
-  const [doorsOpen, setDoorsOpen] = useState(false), [flipped, setFlipped] = useState(false), [xray, setXray] = useState(false);
+  const [doorsOpen, setDoorsOpen] = useState(false), [windowsOpen, setWindowsOpen] = useState(false), [flipped, setFlipped] = useState(false), [xray, setXray] = useState(false);
   const [showPhysicsOverlays, setShowPhysicsOverlays] = useState(false), [showIkDots, setShowIkDots] = useState(false);
   const [steerSweep, setSteerSweep] = useState(false), [throttlePulse, setThrottlePulse] = useState(false);
   const [fireSlugNonce, setFireSlugNonce] = useState(0), [resetPadNonce, setResetPadNonce] = useState(0);
@@ -526,7 +526,7 @@ export default function App() {
     mode,
     onUndo: () => { if (paintSessionRef.current && undoPaint(paintSessionRef.current)) setPaintVersion((v) => v + 1); },
     onRedo: () => { if (paintSessionRef.current && redoPaint(paintSessionRef.current)) setPaintVersion((v) => v + 1); },
-    onToggleDoors: () => setDoorsOpen((v) => !v), onToggleFlip: () => setFlipped((v) => !v), onToggleXray: () => setXray((v) => !v),
+    onToggleDoors: () => setDoorsOpen((v) => !v), onToggleWindows: () => setWindowsOpen((v) => !v), onToggleFlip: () => setFlipped((v) => !v), onToggleXray: () => setXray((v) => !v),
     onToggleSteer: () => setSteerSweep((v) => !v), onToggleThrottle: () => setThrottlePulse((v) => !v), onToggleIkDots: () => setShowIkDots((v) => !v),
     onToggleDock: () => setDockCollapsed((v) => !v), onFireSlug: () => setFireSlugNonce((n) => n + 1), onResetPad: () => setResetPadNonce((n) => n + 1),
     onToggleEvoPause: () => setEvoPaused((v) => !v),
@@ -538,8 +538,8 @@ export default function App() {
   const paintParts = useMemo(() => { void paintVersion; return paintSessionRef.current ? Array.from(paintSessionRef.current.parts.values()) : []; }, [paintVersion]);
   const curTraceSpec = RING_SEQUENCE[trace.stepIdx % RING_SEQUENCE.length], minTraceDots = curTraceSpec.bridgeCenter ? 2 : 3;
   const sharedBuildProps = {
-    rig, doorsOpen, flipped, xray, showPhysicsOverlays, showIkDots, steerSweep, throttlePulse, dockCollapsed, selectedPartName,
-    onToggleDoors: () => setDoorsOpen((v) => !v), onToggleFlip: () => setFlipped((v) => !v), onToggleXray: () => setXray((v) => !v),
+    rig, doorsOpen, windowsOpen, flipped, xray, showPhysicsOverlays, showIkDots, steerSweep, throttlePulse, dockCollapsed, selectedPartName,
+    onToggleDoors: () => setDoorsOpen((v) => !v), onToggleWindows: () => setWindowsOpen((v) => !v), onToggleFlip: () => setFlipped((v) => !v), onToggleXray: () => setXray((v) => !v),
     onTogglePhysics: () => setShowPhysicsOverlays((v) => !v), onToggleIkDots: () => setShowIkDots((v) => !v),
     onToggleSteer: () => setSteerSweep((v) => !v), onToggleThrottle: () => setThrottlePulse((v) => !v),
     onToggleDock: () => setDockCollapsed((v) => !v), onSendToPaint: loadProceduralIntoPainter,
@@ -574,7 +574,7 @@ export default function App() {
         <GarageScene
           dcStyle={dcStyle} testTelemetryRef={testTelemetryRef} mode={mode} archetype={groundLoadout.archetype} rig={rig} testRig={activeTestRig}
           nativeTestBundle={testSource === 'native_khr' ? nativeKhrCar?.bundle ?? null : null}
-          paintSession={paintSessionRef.current} paintVersion={paintVersion} paintWireframe={paintWireframe} doorsOpen={doorsOpen} flipped={flipped} xray={xray}
+          paintSession={paintSessionRef.current} paintVersion={paintVersion} paintWireframe={paintWireframe} doorsOpen={doorsOpen} windowsOpen={windowsOpen} flipped={flipped} xray={xray}
           showPhysicsOverlays={showPhysicsOverlays} showIkDots={showIkDots} steerSweep={steerSweep} throttlePulse={throttlePulse}
           gravityId={gravityId} worldId={worldId} padPaused={padPaused} padTimeScale={padSlowMo ? 0.25 : 1} ecctrlDebug={ecctrlDebug}
           fireSlugNonce={fireSlugNonce} resetPadNonce={resetPadNonce} selectedPartName={selectedPartName} onSelectPart={setSelectedPartName}
@@ -616,7 +616,7 @@ export default function App() {
         )}
 
         {mode === 'test' && touchControlsOn && (
-          <TestPadTouchControls doorsOpen={doorsOpen} onToggleDoors={() => setDoorsOpen((v) => !v)} onFireSlug={() => setFireSlugNonce((n) => n + 1)} onResetPad={() => setResetPadNonce((n) => n + 1)} />
+          <TestPadTouchControls doorsOpen={doorsOpen} windowsOpen={windowsOpen} onToggleDoors={() => setDoorsOpen((v) => !v)} onToggleWindows={() => setWindowsOpen((v) => !v)} onFireSlug={() => setFireSlugNonce((n) => n + 1)} onResetPad={() => setResetPadNonce((n) => n + 1)} />
         )}
 
         {mode === 'trace' && (
@@ -742,12 +742,12 @@ export default function App() {
 
       {mode === 'test' && (
         <TestPadDock
-          telemetryRef={testTelemetryRef} doorsOpen={doorsOpen} dockCollapsed={dockCollapsed} touchControlsOn={touchControlsOn}
+          telemetryRef={testTelemetryRef} doorsOpen={doorsOpen} windowsOpen={windowsOpen} dockCollapsed={dockCollapsed} touchControlsOn={touchControlsOn}
           hasNativeKhrCar={Boolean(nativeKhrCar)} hasImportedCar={paintParts.length > 0} hasTracedCar={trace.traceState.panels.length > 0}
           testSource={testSource} onSetTestSource={setTestSource}
           gravityId={gravityId} worldId={worldId} onSetWorld={setWorldId} onSetGravity={setGravityId} slowMo={padSlowMo} onToggleSlowMo={() => setPadSlowMo((v) => !v)}
           paused={padPaused} onTogglePause={() => setPadPaused((v) => !v)} ecctrlDebug={ecctrlDebug} onToggleEcctrlDebug={() => setEcctrlDebug((v) => !v)}
-          onToggleDoors={() => setDoorsOpen((v) => !v)} onFireSlug={() => setFireSlugNonce((n) => n + 1)}
+          onToggleDoors={() => setDoorsOpen((v) => !v)} onToggleWindows={() => setWindowsOpen((v) => !v)} onFireSlug={() => setFireSlugNonce((n) => n + 1)}
           onResetPad={() => setResetPadNonce((n) => n + 1)} onToggleDock={() => setDockCollapsed((v) => !v)}
           onToggleTouchControls={() => { manualTouchRef.current = true; setTouchControlsOn((v) => !v); }}
         />

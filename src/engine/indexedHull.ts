@@ -297,6 +297,7 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
   const seamRow = NS + NG + NA1;
   const positions: [number, number, number][] = [];
   const idx: number[][][] = [[], []]; // idx[side][station][row], side 0 = +x (left), 1 = -x (right)
+  const greenhouseStations: boolean[] = [];
   for (let s = 0; s < stations.length; s++) {
     const zs = stations[s];
     const isRearEnd = s === 0;
@@ -308,6 +309,7 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
     const rS = Math.min(shape.shoulderRadiusM, 0.5 * (yEdge - yBot), 0.5 * wallXAt(zs, yEdge));
     const yWallTop = yEdge - rS;
     const hasGreenhouse = yWallTop > yBelt;
+    greenhouseStations.push(hasGreenhouse);
     const wallPoly = (y0: number, y1: number): P2[] =>
       Array.from({ length: DENSE + 1 }, (_, i) => { const y = lerp(y0, y1, i / DENSE); return [wallXAt(zs, y), y]; });
     const x0 = wallXAt(zs, yWallTop);
@@ -350,10 +352,10 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
     triangles.push([a, b, c]);
     faceTags.push(tag);
   };
-  const tagFor = (zm: number, r: number, side: 0 | 1): HullPanelId | null => {
+  const tagFor = (zm: number, r: number, side: 0 | 1, station: number): HullPanelId | null => {
     const L = side === 0;
     const sideBand = r < NS;
-    const green = r >= NS && r < NS + NG;
+    const green = r >= NS && r < NS + NG && greenhouseStations[station] && greenhouseStations[station + 1];
     const outer = r < seamRow;
     if (zm > planes.zCowl) return outer ? (L ? 'fender_fl' : 'fender_fr') : 'hood';
     if (zm > planes.zCabBack) {
@@ -380,7 +382,7 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
     const zm = 0.5 * (stations[s] + stations[s + 1]);
     for (let r = 0; r + 1 < R; r++) {
       for (const side of [0, 1] as const) {
-        const tag = tagFor(zm, r, side);
+        const tag = tagFor(zm, r, side, s);
         if (!tag) continue;
         const A = idx[side][s][r], B = idx[side][s][r + 1], C = idx[side][s + 1][r + 1], D = idx[side][s + 1][r];
         // Left: (A,B,C,D) is outward (dRow × dStation). Right half is mirrored → reversed.

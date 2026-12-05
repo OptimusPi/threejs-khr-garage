@@ -102,6 +102,7 @@ export interface TestPadSceneLayerProps {
   rig: BuiltVehicleRig;
   nativeBundle?: KhrAssetBundle | null;
   doorsOpen: boolean;
+  windowsOpen: boolean;
   fireSlugNonce: number;
   resetNonce: number;
   telemetryRef: React.RefObject<HTMLSpanElement | null>;
@@ -124,6 +125,7 @@ function TestPadSim({
   rig,
   nativeBundle = null,
   doorsOpen,
+  windowsOpen,
   fireSlugNonce,
   telemetryRef,
   ecctrlDebug = false,
@@ -196,6 +198,7 @@ function TestPadSim({
   const vehicle = useRef<EcctrlVehicleHandle>(null);
   const joints = useRef<KhrVehicleJointsHandle>(null);
   const doorsApplied = useRef(false);
+  const windowsApplied = useRef(false);
   const [firedSlugs, setFiredSlugs] = useState<FiredSlug[]>([]);
   const follow = useRef<THREE.Vector3 | null>(null);
   const hudClock = useRef(0);
@@ -252,7 +255,14 @@ function TestPadSim({
       ),
     );
 
-    if (doorsApplied.current !== doorsOpen) { doorsApplied.current = doorsOpen; j.toggleRolePrefix(''); }
+    if (doorsApplied.current !== doorsOpen) {
+      doorsApplied.current = doorsOpen;
+      for (const role of ['door', 'hood', 'tailgate', 'moonroof']) j.toggleRolePrefix(role);
+    }
+    if (windowsApplied.current !== windowsOpen) {
+      windowsApplied.current = windowsOpen;
+      j.toggleRolePrefix('glass');
+    }
 
     if (!follow.current) {
       const dist = cameraSpan * 1.12 + 3;

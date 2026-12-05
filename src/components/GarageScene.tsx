@@ -46,7 +46,7 @@ export interface GarageSceneProps {
   paintSession: PaintableMeshSession | null;
   paintVersion?: number;
   paintWireframe?: boolean;
-  doorsOpen: boolean; flipped: boolean; xray: boolean;
+  doorsOpen: boolean; windowsOpen: boolean; flipped: boolean; xray: boolean;
   showPhysicsOverlays: boolean; showIkDots: boolean; steerSweep: boolean; throttlePulse: boolean;
   gravityId?: TestPadGravityId; padPaused?: boolean; padTimeScale?: number; ecctrlDebug?: boolean;
   worldId?: TestWorldId;
@@ -78,6 +78,7 @@ function animateRigJoints(
   targetRig: BuiltVehicleRig,
   basePositions: ReadonlyMap<string, THREE.Vector3>,
   progress: number,
+  windowProgress = progress,
 ): void {
   for (const j of targetRig.joints) {
     const node = targetRig.partsByName.get(j.nodeName);
@@ -91,7 +92,8 @@ function animateRigJoints(
       applyAxisAngle(node, j.axis, target * progress);
     } else {
       const base = basePositions.get(j.nodeName);
-      if (base) node.position.set(base.x + j.axis[0] * j.limits[1] * progress, base.y + j.axis[1] * j.limits[1] * progress, base.z + j.axis[2] * j.limits[1] * progress);
+      const travelProgress = j.role === 'glass' ? windowProgress : progress;
+      if (base) node.position.set(base.x + j.axis[0] * j.limits[1] * travelProgress, base.y + j.axis[1] * j.limits[1] * travelProgress, base.z + j.axis[2] * j.limits[1] * travelProgress);
     }
   }
 }
@@ -105,7 +107,7 @@ interface InnerProps extends GarageSceneProps {
 
 const SceneInner: React.FC<InnerProps> = ({
   dcStyle = false, mode, archetype = 'pickup', rig, testRig, nativeTestBundle = null, paintSession, paintVersion = 0, paintWireframe = false,
-  doorsOpen, flipped, xray, showPhysicsOverlays, showIkDots, steerSweep, throttlePulse,
+  doorsOpen, windowsOpen, flipped, xray, showPhysicsOverlays, showIkDots, steerSweep, throttlePulse,
   gravityId = 'earth', padPaused = false, padTimeScale = 1, ecctrlDebug = false, worldId = 'speedway',
   fireSlugNonce = 0, resetPadNonce = 0, testTelemetryRef, selectedPartName, onSelectPart,
   onToggleDoors, onPartOffsetCommit, paintTool, brushThrough, activePaintPartId, brushRadiusM,
@@ -115,7 +117,7 @@ const SceneInner: React.FC<InnerProps> = ({
   const { camera, controls, size } = useThree();
   cameraRef.current = camera;
   const orbit = controls as OrbitControlsImpl | null;
-  const doorProgress = useRef(0), wheelSpin = useRef(0), steerPhase = useRef(0), paintingRef = useRef(false);
+  const doorProgress = useRef(0), windowProgress = useRef(0), wheelSpin = useRef(0), steerPhase = useRef(0), paintingRef = useRef(false);
   const mutatedRafRef = useRef<number | null>(null);
   const basePosMapRef = useRef<Map<string, THREE.Vector3>>(new Map());
   const previewBasePosRef = useRef<Map<string, THREE.Vector3>>(new Map());
@@ -272,8 +274,9 @@ const SceneInner: React.FC<InnerProps> = ({
     }
     if (mode !== 'build') return;
     damp(doorProgress, 'current', doorsOpen ? 1 : 0, 0.14, rawDt);
+    damp(windowProgress, 'current', windowsOpen ? 1 : 0, 0.14, rawDt);
     if (steerSweep) steerPhase.current += dt * 2.4;
-    animateRigJoints(rig, basePosMapRef.current, doorProgress.current);
+    animateRigJoints(rig, basePosMapRef.current, doorProgress.current, windowProgress.current);
 
     const steerAngle = steerSweep ? Math.sin(steerPhase.current) * 0.45 : 0;
     const steerWheel = rig.partsByName.get('steering_wheel');
@@ -610,7 +613,7 @@ const SceneInner: React.FC<InnerProps> = ({
             </Html>
           }
         >
-          <LazyTestPadSceneLayer rig={testRig} nativeBundle={nativeTestBundle} worldId={worldId} doorsOpen={doorsOpen} fireSlugNonce={fireSlugNonce} resetNonce={resetPadNonce} telemetryRef={testTelemetryRef} gravityId={gravityId} paused={padPaused} timeScale={padTimeScale} ecctrlDebug={ecctrlDebug} dcStyle={dcStyle} />
+          <LazyTestPadSceneLayer rig={testRig} nativeBundle={nativeTestBundle} worldId={worldId} doorsOpen={doorsOpen} windowsOpen={windowsOpen} fireSlugNonce={fireSlugNonce} resetNonce={resetPadNonce} telemetryRef={testTelemetryRef} gravityId={gravityId} paused={padPaused} timeScale={padTimeScale} ecctrlDebug={ecctrlDebug} dcStyle={dcStyle} />
         </Suspense>
       )}
 

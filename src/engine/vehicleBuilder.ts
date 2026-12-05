@@ -1327,9 +1327,15 @@ export function buildProceduralVehicle(
         empty.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
         o.geometry = empty;
       }
-      // Door glass lives in the door's pivot frame.
+      // Door glass lives in the door's pivot frame, including any nested window carrier.
       const parent = o.parent;
-      if (solid && parent && parent !== chassisGroup) o.geometry.translate(-parent.position.x, -parent.position.y, -parent.position.z);
+      if (solid && parent && parent !== chassisGroup) {
+        const pivot = new THREE.Vector3();
+        for (let ancestor: THREE.Object3D | null = parent; ancestor && ancestor !== chassisGroup; ancestor = ancestor.parent) {
+          pivot.add(ancestor.position);
+        }
+        o.geometry.translate(-pivot.x, -pivot.y, -pivot.z);
+      }
       if (id) used.add(id);
     }
     for (const id of HULL_GLASS_IDS) used.add(id);
@@ -1444,6 +1450,28 @@ export function buildProceduralVehicle(
       });
     }
 
+    const attachRollDownWindow = (
+      doorGroup: THREE.Group,
+      side: string,
+      glassMesh: THREE.Mesh,
+      center: [number, number, number],
+    ): void => {
+      const name = `window_${side}`;
+      const windowGroup = new THREE.Group();
+      windowGroup.name = name;
+      windowGroup.add(glassMesh);
+      doorGroup.add(windowGroup);
+      registerPart(name, windowGroup, 3, center, true);
+      glassMesh.geometry.computeBoundingBox();
+      const bounds = glassMesh.geometry.boundingBox;
+      const glassHeight = bounds ? bounds.max.y - bounds.min.y : 0.4;
+      joints.push({
+        nodeName: name, connectedNodeName: doorGroup.name, role: 'glass', kind: 'prismatic',
+        axis: [0, -1, 0], limits: [0, r3(Math.max(0.08, glassHeight - 0.025))],
+        stiffness: 42, damping: 12, massKg: 3, breakawayImpulseNs: 900,
+      });
+    };
+
     for (const s of [1, -1] as const) {
       const side = s > 0 ? 'fl' : 'fr';
       const piv = s > 0 ? model.hinges.door_fl : model.hinges.door_fr;
@@ -1462,7 +1490,7 @@ export function buildProceduralVehicle(
       }
       const glassWorld = s > 0 ? model.masterHull.glass.door_fl : model.masterHull.glass.door_fr;
       const glassLocal = translateFaces([insetFace(glassWorld, glassChannelInset)], piv);
-      doorGroup.add(buildQuadShellMesh(`door_glass_${side}`, glassLocal, glassT, glassMat, 'glass'));
+      const glassMesh = buildQuadShellMesh(`door_glass_${side}`, glassLocal, glassT, glassMat, 'glass');
       const handle = boxMesh(
         `door_handle_${side}`, [0.022, 0.044, 0.12],
         [s * 0.018, beltY - 0.02 - piv[1], model.layout.zDoorRear + 0.08 - piv[2]], trimMat,
@@ -1470,12 +1498,18 @@ export function buildProceduralVehicle(
       handle.add(makeEmpty(`IK_DoorHandle_${side.toUpperCase()}`, [s > 0 ? 0.052 : -0.052, 0, 0]));
       doorGroup.add(handle);
       chassisGroup.add(doorGroup);
-      registerPart(`door_${side}`, doorGroup, 24.2, [s * xOut, (ySill + roofY) * 0.5, (zCowl + model.layout.zDoorRear) * 0.5], true);
+      registerPart(`door_${side}`, doorGroup, 21.2, [s * xOut, (ySill + roofY) * 0.5, (zCowl + model.layout.zDoorRear) * 0.5], true);
       joints.push({
         nodeName: `door_${side}`, connectedNodeName: 'Chassis', role: s > 0 ? 'door_fl' : 'door_fr',
         kind: 'revolute', axis: [0, 1, 0], limits: s > 0 ? [-1.18, 0] : [0, 1.18],
-        stiffness: 65, damping: 14, massKg: 24.2, breakawayImpulseNs: 2400,
+        stiffness: 65, damping: 14, massKg: 21.2, breakawayImpulseNs: 2400,
       });
+      attachRollDownWindow(
+        doorGroup,
+        side,
+        glassMesh,
+        [s * xOut, (beltY + roofY) * 0.5, (zCowl + model.layout.zDoorRear) * 0.5],
+      );
 
       const mw = loadout.mirrorStyle === 'tow' ? 0.22 : loadout.mirrorStyle === 'aero' ? 0.14 : 0.17;
       const mh = loadout.mirrorStyle === 'tow' ? 0.18 : 0.11;
@@ -1535,9 +1569,9 @@ export function buildProceduralVehicle(
           addSharedShell(doorGroup, `door_window_frame_${side}`, frameFaces, wallT, mat('door_rear'), piv);
         }
         const glassWorld = s > 0 ? model.masterHull.glass.door_rl : model.masterHull.glass.door_rr;
-        if (glassWorld) {
-          doorGroup.add(buildQuadShellMesh(`door_glass_${side}`, translateFaces([insetFace(glassWorld, glassChannelInset)], piv), glassT, glassMat, 'glass'));
-        }
+        const glassMesh = glassWorld
+          ? buildQuadShellMesh(`door_glass_${side}`, translateFaces([insetFace(glassWorld, glassChannelInset)], piv), glassT, glassMat, 'glass')
+          : null;
         const handle = boxMesh(
           `door_handle_${side}`, [0.022, 0.044, 0.12],
           [s * 0.018, beltY - 0.02 - piv[1], model.layout.zRearDoorRear + 0.08 - piv[2]], trimMat,
@@ -1545,13 +1579,21 @@ export function buildProceduralVehicle(
         handle.add(makeEmpty(`IK_DoorHandle_${side.toUpperCase()}`, [s > 0 ? 0.052 : -0.052, 0, 0]));
         doorGroup.add(handle);
         chassisGroup.add(doorGroup);
-        registerPart(`door_${side}`, doorGroup, 22, [s * xOut, (ySill + roofY) * 0.5, (model.layout.zDoorRear + model.layout.zRearDoorRear) * 0.5], true);
+        registerPart(`door_${side}`, doorGroup, 19, [s * xOut, (ySill + roofY) * 0.5, (model.layout.zDoorRear + model.layout.zRearDoorRear) * 0.5], true);
         // Hinged at the front edge; same sign convention as the front doors (swings out, trailing edge rearward).
         joints.push({
           nodeName: `door_${side}`, connectedNodeName: 'Chassis', role: s > 0 ? 'door_rl' : 'door_rr',
           kind: 'revolute', axis: [0, 1, 0], limits: s > 0 ? [-1.18, 0] : [0, 1.18],
-          stiffness: 65, damping: 14, massKg: 22, breakawayImpulseNs: 2400,
+          stiffness: 65, damping: 14, massKg: 19, breakawayImpulseNs: 2400,
         });
+        if (glassMesh) {
+          attachRollDownWindow(
+            doorGroup,
+            side,
+            glassMesh,
+            [s * xOut, (beltY + roofY) * 0.5, (model.layout.zDoorRear + model.layout.zRearDoorRear) * 0.5],
+          );
+        }
       }
     }
 

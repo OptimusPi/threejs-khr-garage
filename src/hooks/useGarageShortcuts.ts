@@ -6,6 +6,7 @@ interface ShortcutHandlers {
   onUndo: () => void;
   onRedo: () => void;
   onToggleDoors: () => void;
+  onToggleWindows: () => void;
   onToggleFlip: () => void;
   onToggleXray: () => void;
   onToggleSteer: () => void;
@@ -49,6 +50,7 @@ export function useGarageShortcuts(handlers: ShortcutHandlers): void {
         if (e.code === 'KeyF') h.onFireSlug?.();
         else if (e.code === 'KeyR') h.onResetPad?.();
         else if (e.code === 'KeyO') h.onToggleDoors();
+        else if (e.code === 'KeyW') h.onToggleWindows();
         else if (e.code === 'KeyH') h.onToggleDock();
         else if (e.code === 'Escape') h.onEscape();
         else if (e.code === 'Space') e.preventDefault();
@@ -70,6 +72,7 @@ export function useGarageShortcuts(handlers: ShortcutHandlers): void {
         return;
       }
       if (e.code === 'KeyD' || e.code === 'KeyO') h.onToggleDoors();
+      else if (e.code === 'KeyW') h.onToggleWindows();
       else if (e.code === 'KeyI') h.onToggleIkDots?.();
       else if (e.code === 'KeyU') h.onToggleFlip();
       else if (e.code === 'KeyT') h.onToggleXray();

@@ -1,12 +1,13 @@
 import React from 'react';
 import type { TestPadGravityId } from './TestPadSceneLayer';
 import type { TestWorldId } from '../worlds/speedway/worldMath';
-import { ChevronDown, ChevronUp, Crosshair, DoorOpen, Gamepad2, Gauge, RotateCcw } from 'lucide-react';
+import { ChevronDown, ChevronUp, Crosshair, DoorOpen, Gamepad2, Gauge, RotateCcw, Square } from 'lucide-react';
 
 export type TestVehicleSource = 'procedural' | 'imported' | 'traced' | 'native_khr';
 
 export interface TestPadDockProps {
   doorsOpen: boolean;
+  windowsOpen: boolean;
   dockCollapsed: boolean;
   touchControlsOn?: boolean;
   hasNativeKhrCar?: boolean;
@@ -23,6 +24,7 @@ export interface TestPadDockProps {
   ecctrlDebug?: boolean; onToggleEcctrlDebug?: () => void;
   telemetryRef: React.Ref<HTMLSpanElement>;
   onToggleDoors: () => void;
+  onToggleWindows: () => void;
   onFireSlug: () => void;
   onResetPad: () => void;
   onToggleDock: () => void;
@@ -31,6 +33,7 @@ export interface TestPadDockProps {
 
 export const TestPadDock: React.FC<TestPadDockProps> = ({
   doorsOpen,
+  windowsOpen,
   dockCollapsed,
   touchControlsOn = false,
   hasNativeKhrCar = false,
@@ -41,6 +44,7 @@ export const TestPadDock: React.FC<TestPadDockProps> = ({
   gravityId = 'earth', worldId = 'speedway', onSetWorld, onSetGravity, slowMo = false, onToggleSlowMo, paused = false, onTogglePause, ecctrlDebug = false, onToggleEcctrlDebug,
   telemetryRef,
   onToggleDoors,
+  onToggleWindows,
   onFireSlug,
   onResetPad,
   onToggleDock,
@@ -118,6 +122,17 @@ export const TestPadDock: React.FC<TestPadDockProps> = ({
           title="Actuate revolute/prismatic KHR joints via Rapier motors [O]"
         >
           <DoorOpen className="w-3 h-3" /> Doors [O]
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleWindows}
+          className={`touch-target inline-flex items-center justify-center gap-1 px-2 py-0.5 rounded-xs border whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+            windowsOpen ? 'bg-[var(--accent-signal)] text-zinc-950 border-amber-300 font-semibold' : 'bg-[var(--surface-control)] border-[var(--border-hairline)] text-[var(--ink-primary)] hover:border-zinc-500'
+          }`}
+          title="Actuate door-glass prismatic KHR joints via Rapier motors [W]"
+        >
+          <Square className="w-3 h-3" /> Windows [W]
         </button>
 
         <button

@@ -470,7 +470,6 @@ export async function validateKhrBuffer(
 
     const axisSign = forwardAxis === '-Z' ? -1 : 1;
     rig.root.updateWorldMatrix(true, true);
-    const invSourceChassis = rig.chassisGroup.matrixWorld.clone().invert();
     const sourcePivot = new THREE.Vector3();
     for (const expected of rig.joints) {
       const body = bodyByName.get(expected.nodeName);
@@ -485,11 +484,15 @@ export async function validateKhrBuffer(
       }
       const sourceObject = rig.partsByName.get(expected.nodeName) ?? rig.root.getObjectByName(expected.nodeName);
       if (sourceObject) {
-        sourcePivot.setFromMatrixPosition(sourceObject.matrixWorld).applyMatrix4(invSourceChassis);
+        const connectedObject =
+          rig.partsByName.get(expected.connectedNodeName) ??
+          rig.root.getObjectByName(expected.connectedNodeName) ??
+          rig.chassisGroup;
+        sourcePivot.setFromMatrixPosition(sourceObject.matrixWorld).applyMatrix4(connectedObject.matrixWorld.clone().invert());
         const expectedAnchor = [sourcePivot.x, sourcePivot.y, sourcePivot.z];
         for (let axis = 0; axis < 3; axis++) {
           if (!near(joint.anchor1[axis], expectedAnchor[axis])) {
-            errors.push(`Joint "${expected.nodeName}" chassis anchor[${axis}] does not coincide with the source pivot`);
+            errors.push(`Joint "${expected.nodeName}" parent anchor[${axis}] does not coincide with the source pivot`);
           }
           if (!near(joint.anchor2[axis], 0)) errors.push(`Joint "${expected.nodeName}" child anchor[${axis}] is not at the exported pivot`);
         }

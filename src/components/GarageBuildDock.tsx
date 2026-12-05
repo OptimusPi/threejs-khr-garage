@@ -34,6 +34,7 @@ export interface GarageBuildDockProps {
   loadout: VehicleLoadout;
   rig: BuiltVehicleRig;
   doorsOpen: boolean;
+  windowsOpen: boolean;
   flipped: boolean;
   xray: boolean;
   showPhysicsOverlays: boolean;
@@ -44,6 +45,7 @@ export interface GarageBuildDockProps {
   selectedPartName: string | null;
   onUpdateLoadout: (patch: Partial<VehicleLoadout>) => void;
   onToggleDoors: () => void;
+  onToggleWindows: () => void;
   onToggleFlip: () => void;
   onToggleXray: () => void;
   onTogglePhysics: () => void;
@@ -67,9 +69,9 @@ function formatParamValue(def: ParamDef, value: number): string {
 }
 
 export const GarageBuildDock: React.FC<GarageBuildDockProps> = ({
-  loadout, rig, doorsOpen, flipped, xray, showPhysicsOverlays, showIkDots, steerSweep, throttlePulse,
+  loadout, rig, doorsOpen, windowsOpen, flipped, xray, showPhysicsOverlays, showIkDots, steerSweep, throttlePulse,
   dockCollapsed, selectedPartName,
-  onUpdateLoadout, onToggleDoors, onToggleFlip, onToggleXray, onTogglePhysics, onToggleIkDots,
+  onUpdateLoadout, onToggleDoors, onToggleWindows, onToggleFlip, onToggleXray, onTogglePhysics, onToggleIkDots,
   onToggleSteer, onToggleThrottle, onToggleDock, onResetOffsets, onSendToPaint, onOpenShapeCad, onOpenTuneLut, onEnterEvolutionArena,
 }) => {
   const [drawer, setDrawer] = useState<SubDrawer>('archetype');
@@ -163,6 +165,7 @@ export const GarageBuildDock: React.FC<GarageBuildDockProps> = ({
           ))}
           <div className="w-px h-4 bg-[var(--border-hairline)] mx-0.5 shrink-0" />
           <button type="button" onClick={onToggleDoors} className={`touch-target inline-flex items-center justify-center px-2 py-0.5 rounded-xs border whitespace-nowrap shrink-0 cursor-pointer ${doorsOpen ? 'bg-[var(--accent-signal)] text-zinc-950 border-amber-300 font-semibold' : 'bg-[var(--surface-control)] border-[var(--border-hairline)] text-[var(--ink-primary)] hover:border-zinc-500'}`}>Doors [D]</button>
+          <button type="button" onClick={onToggleWindows} className={`touch-target inline-flex items-center justify-center px-2 py-0.5 rounded-xs border whitespace-nowrap shrink-0 cursor-pointer ${windowsOpen ? 'bg-[var(--accent-signal)] text-zinc-950 border-amber-300 font-semibold' : 'bg-[var(--surface-control)] border-[var(--border-hairline)] text-[var(--ink-primary)] hover:border-zinc-500'}`}>Windows [W]</button>
           <button type="button" onClick={onToggleFlip} className={`touch-target inline-flex items-center justify-center px-2 py-0.5 rounded-xs border whitespace-nowrap shrink-0 cursor-pointer ${flipped ? 'bg-rose-500 text-zinc-950 border-rose-400 font-semibold' : 'bg-[var(--surface-control)] border-[var(--border-hairline)] text-[var(--ink-primary)] hover:border-zinc-500'}`}>Flip [U]</button>
           <button type="button" onClick={onToggleXray} className={`touch-target inline-flex items-center justify-center px-2 py-0.5 rounded-xs border whitespace-nowrap shrink-0 cursor-pointer ${xray ? 'bg-[var(--accent-gizmo)] text-zinc-950 border-cyan-300 font-semibold' : 'bg-[var(--surface-control)] border-[var(--border-hairline)] text-[var(--ink-primary)] hover:border-zinc-500'}`}>X-Ray [T]</button>
           <button type="button" onClick={onToggleThrottle} className={`touch-target inline-flex items-center justify-center px-2 py-0.5 rounded-xs border whitespace-nowrap shrink-0 cursor-pointer ${throttlePulse ? 'bg-[var(--accent-signal)] text-zinc-950 border-amber-300 font-semibold' : 'bg-[var(--surface-control)] border-[var(--border-hairline)] text-[var(--ink-primary)] hover:border-zinc-500'}`} title="Toggle wheel & thruster spin [Space]">Spin</button>
