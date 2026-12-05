@@ -1,0 +1,59 @@
+{
+  "name": "kolmogorov-garage-khr-lab",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Kolmogorov Garage — procedural paper-shell vehicle CAD, 3D face paintbrush segmentation, and KHR_physics_rigid_bodies + @pinkaphant/ecctrl .glb authoring workbench.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port=3001 --host=0.0.0.0",
+    "build": "vite build",
+    "preview": "vite preview",
+    "postinstall": "patch-package",
+    "lint": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
+    "deploy": "npm run build && npx wrangler deploy",
+    "sim:worker": "node --import tsx sim-worker/server.ts"
+  },
+  "dependencies": {
+    "@dimforge/rapier3d-compat": "0.19.2",
+    "@khr3/c12": "^0.4.0",
+    "@khr3/core": "^0.2.24",
+    "@khr3/kolmo": "file:vendor/khr3-kolmo-0.1.0-beta.1.tgz",
+    "@khr3/roads": "^0.1.3",
+    "@pinkaphant/ecctrl": "2.0.4-beta.13",
+    "@preact/signals-core": "^1.14.5",
+    "@react-three/drei": "^10.7.7",
+    "@react-three/fiber": "^9.6.1",
+    "@react-three/rapier": "^2.2.0",
+    "@react-three/uikit": "^1.0.78",
+    "@react-three/uikit-default": "^1.0.78",
+    "lucide-react": "^0.546.0",
+    "maath": "^0.10.8",
+    "react": "^19.2.7",
+    "react-dom": "^19.2.7",
+    "three": "0.184.0",
+    "three-mesh-bvh": "^0.10.0"
+  },
+  "overrides": {
+    "@dimforge/rapier3d-compat": "0.19.2",
+    "@pinkaphant/ecctrl": "2.0.4-beta.13",
+    "three": "0.184.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261201.1",
+    "@tailwindcss/vite": "^4.1.18",
+    "@types/node": "^22.20.5",
+    "@types/react": "^19.2.16",
+    "@types/react-dom": "^19.2.3",
+    "@types/three": "0.184.0",
+    "@vitejs/plugin-react": "^6.1.1",
+    "patch-package": "^8.0.1",
+    "tailwindcss": "^4.1.18",
+    "tsx": "^4.21.0",
+    "typescript": "^6.0.3",
+    "vite": "^8.3.8"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "fsevents@2.3.3": true
+  }
+}
