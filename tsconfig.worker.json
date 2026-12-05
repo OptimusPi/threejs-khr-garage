@@ -1,0 +1,22 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "lib": ["ES2022", "DOM"],
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "types": ["node", "@cloudflare/workers-types"]
+  },
+  "include": [
+    "worker/**/*.ts",
+    "src/engine/evoGenetics.ts",
+    "src/engine/evoProtocol.ts",
+    "src/engine/vehicleBlueprint.ts",
+    "src/engine/vehicleSpecs.ts",
+    "src/engine/wheelMaker.ts"
+  ]
+}
