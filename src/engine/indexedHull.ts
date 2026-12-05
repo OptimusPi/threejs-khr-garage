@@ -21,7 +21,7 @@ export type HullPanelId =
   | 'cab' | 'door_fl' | 'door_fr' | 'door_rl' | 'door_rr'
   | 'bed' | 'tail_corner_l' | 'tail_corner_r' | 'tailgate'
   | 'apron'
-  | 'windshield' | 'backlight' | 'glass_door_fl' | 'glass_door_fr' | 'glass_door_rl' | 'glass_door_rr';
+  | 'windshield' | 'backlight' | 'glass_door_fl' | 'glass_door_fr' | 'glass_door_rl' | 'glass_door_rr' | 'glass_quarter_l' | 'glass_quarter_r';
 
 export const HULL_GLASS_IDS: ReadonlySet<HullPanelId> = new Set<HullPanelId>([
   'windshield', 'backlight', 'glass_door_fl', 'glass_door_fr', 'glass_door_rl', 'glass_door_rr',
@@ -362,8 +362,11 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
       const inside = r >= seamRow; // inboard of the pillars
       if (inside && zm > frame.zRoofFront) return 'windshield';
       if (inside && zm < frame.zRoofRear) return 'backlight';
-      if (green && zm < frame.zRoofFront && zm > planes.zDoorRear) return L ? 'glass_door_fl' : 'glass_door_fr';
-      if (green && zm < frame.zRoofFront && planes.zRearDoorRear !== undefined && zm > planes.zRearDoorRear) return L ? 'glass_door_rl' : 'glass_door_rr';
+      // The door opening follows the whole side quad through the sloped A pillar.
+      // Stopping glass at zRoofFront turns that entire triangular side into solid cab.
+      if (green && zm > planes.zDoorRear) return L ? 'glass_door_fl' : 'glass_door_fr';
+      if (green && planes.zRearDoorRear !== undefined && zm > planes.zRearDoorRear) return L ? 'glass_door_rl' : 'glass_door_rr';
+      if (green && zm < planes.zDoorRear - 0.04 && zm > Math.max(planes.zCabBack + 0.06, frame.zRoofRear)) return L ? 'glass_quarter_l' : 'glass_quarter_r';
       if (doorBand && zm > planes.zDoorRear) return L ? 'door_fl' : 'door_fr';
       if (doorBand && planes.zRearDoorRear !== undefined && zm > planes.zRearDoorRear) return L ? 'door_rl' : 'door_rr';
       return 'cab';

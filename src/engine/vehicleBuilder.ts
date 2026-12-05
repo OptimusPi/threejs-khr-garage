@@ -1306,7 +1306,7 @@ export function buildProceduralVehicle(
       windshield_glass: 'windshield', rear_cab_glass: 'backlight',
       door_glass_fl: 'glass_door_fl', door_glass_fr: 'glass_door_fr',
       door_glass_rl: 'glass_door_rl', door_glass_rr: 'glass_door_rr',
-      cab_quarter_glass_l: null, cab_quarter_glass_r: null,
+      cab_quarter_glass_l: 'glass_quarter_l', cab_quarter_glass_r: 'glass_quarter_r',
     };
     for (const [n, id] of Object.entries(GLASS_NODE)) {
       const o = chassisGroup.getObjectByName(n);
@@ -1315,6 +1315,13 @@ export function buildProceduralVehicle(
       o.geometry.dispose();
       if (solid) {
         o.geometry = panelSolidToGeometry(solid);
+        // Glass sits inside its channel, not coplanar with the painted frame.
+        const surface = hull.triangles.find((_, i) => hull.faceTags[i] === id);
+        const normal = surface ? computeUnitFaceNormal(surface.map((v) => hull.positions[v])) : null;
+        if (normal) {
+          const channelInset = Math.max(0.002, (wallT - VEHICLE_GAUGE.glassThicknessM) * 0.5);
+          o.geometry.translate(-normal[0] * channelInset, -normal[1] * channelInset, -normal[2] * channelInset);
+        }
       } else {
         const empty = new THREE.BufferGeometry();
         empty.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
@@ -1341,10 +1348,14 @@ export function buildProceduralVehicle(
       if (used.has(id) || partsByName.has(id)) continue;
       const solid = buildPanelSolid(hull, id, wallT);
       if (!solid) continue;
-      const mesh = new THREE.Mesh(panelSolidToGeometry(solid), mat('hood'));
+      const isGlass = id.startsWith('glass_');
+      const ws = isGlass ? chassisGroup.getObjectByName('windshield_glass') : null;
+      const m = ws instanceof THREE.Mesh ? ws.material : mat('hood');
+      const mesh = new THREE.Mesh(panelSolidToGeometry(solid), m);
       mesh.name = `indexed_${id}`;
       if (id === 'nose') mesh.position.z = -wallT;
-      mesh.castShadow = mesh.receiveShadow = true;
+      mesh.castShadow = !isGlass;
+      mesh.receiveShadow = true;
       chassisGroup.add(mesh);
     }
   };
@@ -1441,6 +1452,14 @@ export function buildProceduralVehicle(
       doorGroup.name = `door_${side}`;
       doorGroup.position.set(...piv);
       addSharedShell(doorGroup, `door_panel_${side}`, faces, wallT, mat('door_front'), piv);
+      if (indexedHull) {
+        // Indexed glass owns the opening. Restore the door's complete mitered frame
+        // (including the sloped A pillar) from the canonical master-hull assembly.
+        const frameFaces = faces.filter((face) =>
+          face.reduce((sum, p) => sum + p[1], 0) / face.length > model.masterHull.frame.beltY + 1e-6
+        );
+        addSharedShell(doorGroup, `door_window_frame_${side}`, frameFaces, wallT, mat('door_front'), piv);
+      }
       const glassWorld = s > 0 ? model.masterHull.glass.door_fl : model.masterHull.glass.door_fr;
       const glassLocal = translateFaces([insetFace(glassWorld, glassChannelInset)], piv);
       doorGroup.add(buildQuadShellMesh(`door_glass_${side}`, glassLocal, glassT, glassMat, 'glass'));
@@ -1509,6 +1528,12 @@ export function buildProceduralVehicle(
         doorGroup.name = `door_${side}`;
         doorGroup.position.set(...piv);
         addSharedShell(doorGroup, `door_panel_${side}`, faces, wallT, mat('door_rear'), piv);
+        if (indexedHull) {
+          const frameFaces = faces.filter((face) =>
+            face.reduce((sum, p) => sum + p[1], 0) / face.length > model.masterHull.frame.beltY + 1e-6
+          );
+          addSharedShell(doorGroup, `door_window_frame_${side}`, frameFaces, wallT, mat('door_rear'), piv);
+        }
         const glassWorld = s > 0 ? model.masterHull.glass.door_rl : model.masterHull.glass.door_rr;
         if (glassWorld) {
           doorGroup.add(buildQuadShellMesh(`door_glass_${side}`, translateFaces([insetFace(glassWorld, glassChannelInset)], piv), glassT, glassMat, 'glass'));
