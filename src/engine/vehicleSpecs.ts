@@ -4,6 +4,7 @@ import { spec as minivan } from './archetypes/minivan';
 import { spec as suv4Door } from './archetypes/suv4Door';
 import { DEFAULT_WHEEL_PUCK } from './wheelMaker';
 import type { KolmogorovDriveTune } from './kolmogorovTune';
+import type { HullShapeSpec } from './indexedHull';
 
 export type VehicleArchetypeId = 'pickup' | 'pickup-ext' | 'car-2door-trunk' | 'car-4door-trunk' | 'minivan' | 'suv-4door';
 
@@ -98,6 +99,10 @@ export interface VehicleLoadout {
   mirrorStyle: 'stock' | 'aero' | 'tow';
   /** `pickup-ext` only: add rear doors (extended-cab 4-door option). */
   fourDoor?: boolean;
+  /** Unified indexed-hull tessellation LOD (`1..4`, default `1`). */
+  hullLod?: 1 | 2 | 3 | 4;
+  /** Unified indexed-hull curvature & feature-line parameters (`HullShapeSpec`). */
+  hullShape?: Partial<HullShapeSpec>;
   bodyColorHex?: string;
   shape?: VehicleShapeOverrides;
   customShapes?: CustomShapePartSpec[];
@@ -314,6 +319,8 @@ export const DEFAULT_LOADOUT: VehicleLoadout = {
   thrusterThrustN: 8500,
   seatStyle: 'bucket',
   mirrorStyle: 'stock',
+  hullLod: 1,
+  hullShape: undefined,
   bodyColorHex: undefined,
   shape: undefined,
   customShapes: [],
@@ -327,16 +334,16 @@ export const HARLEQUIN_PALETTE: Record<string, number> = {
   hood: 0x3b6bc4,
   fender: 0x0ea5e9,
   fender_flare: 0x9b55c7,
-  rocker: 0x475569,
+  rocker: 0x8b4cc7,
   cab_roof: 0xf4be37,
   cab_back: 0xf472b6,
   door_front: 0xd1322c,
-  door_rear: 0xe66a2e,
-  door_slide: 0xd1322c,
+  door_rear: 0xc93b98,
+  door_slide: 0x2d8a4e,
   bed_quarter: 0x2d8a4e,
   bed_inner: 0xe5862e,
-  tailgate: 0xc93b98,
-  trunk: 0xc93b98,
+  tailgate: 0x9b55c7,
+  trunk: 0xe5862e,
   interior_seat: 0x6f737a,
   interior_dash: 0x33373f,
   interior_wheel: 0x5c3e2e,

@@ -1,20 +1,34 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { effect } from '@preact/signals-core';
 import { Check, ChevronDown, ChevronUp, Copy, Dna, Paintbrush, RotateCcw, Shapes, Sliders, Terminal } from 'lucide-react';
 import { isDefaultKolmogorovTune } from '../engine/kolmogorovTune';
 import {
   ARCHETYPE_SPECS,
   DEFAULT_LOADOUT,
-  type FinishPresetId,
   type VehicleArchetypeId,
   type VehicleLoadout,
   type WheelPresetId,
 } from '../engine/vehicleSpecs';
 import { resolveArchetypeSpec, type BuiltVehicleRig } from '../engine/vehicleBuilder';
 import {
+  HULL_SHAPE_RANGES,
+  resolveHullShape,
+  type HullShapeSpec,
+} from '../engine/indexedHull';
+import {
+  flushCommitLiveLoadout,
+  liveLoadoutRef,
+  liveLoadoutSignal,
+  liveMassKgSignal,
+  patchLiveHullShape,
+  patchLiveLoadout,
+  scheduleCommitLiveLoadout,
+  setLiveHullLod,
+} from '../engine/garageLiveState';
+import {
   CAR_RECIPE_PRESETS,
   PICKUP_PARAMS,
   applyCarRecipe,
-  encodeKolmogorovChar,
   formatKolmogorovByte,
   formatKolmogorovGene,
   packKolmogorovByte, formatCompactGene,
@@ -89,6 +103,97 @@ function formatParamValue(def: ParamDef, value: number): string {
   return `${value.toFixed(2)}${def.unit}`;
 }
 
+interface HullCurveSliderDef {
+  key: keyof HullShapeSpec;
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  decimals: number;
+}
+
+const HULL_CURVE_SLIDERS: readonly HullCurveSliderDef[] = [
+  { key: 'shoulderRadiusM', label: 'Shoulder R', min: HULL_SHAPE_RANGES.shoulderRadiusM[0], max: HULL_SHAPE_RANGES.shoulderRadiusM[1], step: 0.005, decimals: 3 },
+  { key: 'hoodCrownM', label: 'Hood Crown', min: HULL_SHAPE_RANGES.hoodCrownM[0], max: HULL_SHAPE_RANGES.hoodCrownM[1], step: 0.005, decimals: 3 },
+  { key: 'roofCrownM', label: 'Roof Crown', min: HULL_SHAPE_RANGES.roofCrownM[0], max: HULL_SHAPE_RANGES.roofCrownM[1], step: 0.005, decimals: 3 },
+  { key: 'characterLineDepthM', label: 'Character Crease', min: HULL_SHAPE_RANGES.characterLineDepthM[0], max: HULL_SHAPE_RANGES.characterLineDepthM[1], step: 0.001, decimals: 3 },
+  { key: 'flareOutM', label: 'Arch Flare', min: HULL_SHAPE_RANGES.flareOutM[0], max: HULL_SHAPE_RANGES.flareOutM[1], step: 0.005, decimals: 3 },
+];
+
+const LOD_LEVELS = [1, 2, 3, 4] as const;
+
+interface LiveRangeSliderProps {
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  accentClass?: string;
+  readValue: (loadout: VehicleLoadout) => number;
+  formatValue: (v: number) => string;
+  onLiveInput: (v: number) => void;
+}
+
+const LiveRangeSlider: React.FC<LiveRangeSliderProps> = ({
+  label, min, max, step, accentClass = 'accent-amber-400', readValue, formatValue, onLiveInput,
+}) => {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const readoutRef = useRef<HTMLSpanElement | null>(null);
+  const draggingRef = useRef(false);
+  const readRef = useRef(readValue);
+  const formatRef = useRef(formatValue);
+  readRef.current = readValue;
+  formatRef.current = formatValue;
+
+  useEffect(() => {
+    return effect(() => {
+      const val = readRef.current(liveLoadoutSignal.value);
+      if (inputRef.current && !draggingRef.current) {
+        inputRef.current.value = String(val);
+      }
+      if (readoutRef.current) {
+        readoutRef.current.textContent = formatRef.current(val);
+      }
+    });
+  }, []);
+
+  const initialVal = readValue(liveLoadoutRef.current);
+
+  return (
+    <label className="touch-target-y flex items-center gap-1.5 shrink-0">
+      <span className="text-[var(--ink-muted)] whitespace-nowrap">{label}</span>
+      <input
+        ref={inputRef}
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        defaultValue={initialVal}
+        onPointerDown={() => { draggingRef.current = true; }}
+        onChange={(e) => {
+          const next = Number(e.target.value);
+          if (readoutRef.current) readoutRef.current.textContent = formatRef.current(next);
+          onLiveInput(next);
+        }}
+        onPointerUp={() => {
+          draggingRef.current = false;
+          flushCommitLiveLoadout();
+        }}
+        onBlur={() => {
+          draggingRef.current = false;
+          flushCommitLiveLoadout();
+        }}
+        onKeyUp={() => {
+          flushCommitLiveLoadout();
+        }}
+        className={`w-20 ${accentClass}`}
+      />
+      <span ref={readoutRef} className="font-mono text-[var(--ink-primary)] min-w-[3.2rem] tabular-nums whitespace-nowrap">
+        {formatValue(initialVal)}
+      </span>
+    </label>
+  );
+};
+
 export const GarageBuildDock: React.FC<GarageBuildDockProps> = ({
   loadout, rig, doorsOpen, windowsOpen, flipped, xray, showPhysicsOverlays, showIkDots, steerSweep, throttlePulse,
   dockCollapsed, selectedPartName,
@@ -101,9 +206,18 @@ export const GarageBuildDock: React.FC<GarageBuildDockProps> = ({
   const [geneDraft, setGeneDraft] = useState('');
 
   const wSpec = loadout.wheelPuck;
-  const spec = resolveArchetypeSpec(loadout);
   const updateWheel = (patch: Partial<typeof wSpec>) => onUpdateLoadout({ wheelPuck: { ...wSpec, ...patch } });
   const customShapeCount = loadout.customShapes?.length ?? 0;
+  const massSpanRef = useRef<HTMLSpanElement | null>(null);
+
+  useEffect(() => {
+    return effect(() => {
+      const m = liveMassKgSignal.value;
+      if (massSpanRef.current && m > 0) {
+        massSpanRef.current.textContent = `${m}kg`;
+      }
+    });
+  }, []);
 
   const geneU32 = packKolmogorovGene(loadout);
   const geneHex = formatKolmogorovGene(geneU32);
@@ -112,26 +226,21 @@ export const GarageBuildDock: React.FC<GarageBuildDockProps> = ({
   const byteGlyph = formatCompactGene(loadout);
 
   const renderBlueprintSliders = (groups: readonly ParamDef['group'][]) =>
-    PICKUP_PARAMS.filter((def) => groups.includes(def.group)).map((def) => {
-      const value = readBlueprintParam(loadout, spec, def);
-      return (
-        <label key={def.key} className="touch-target-y flex items-center gap-1.5 shrink-0">
-          <span className="text-[var(--ink-muted)] whitespace-nowrap">{def.label}</span>
-          <input
-            type="range"
-            min={def.min}
-            max={def.max}
-            step={def.step}
-            value={value}
-            onChange={(e) => onUpdateLoadout(patchBlueprintParam(loadout, def.key, Number(e.target.value)))}
-            className="w-20 accent-amber-400"
-          />
-          <span className="font-mono text-[var(--ink-primary)] min-w-[3.2rem] tabular-nums whitespace-nowrap">
-            {formatParamValue(def, value)}
-          </span>
-        </label>
-      );
-    });
+    PICKUP_PARAMS.filter((def) => groups.includes(def.group)).map((def) => (
+      <LiveRangeSlider
+        key={def.key}
+        label={def.label}
+        min={def.min}
+        max={def.max}
+        step={def.step}
+        readValue={(lo) => readBlueprintParam(lo, resolveArchetypeSpec(lo), def)}
+        formatValue={(v) => formatParamValue(def, v)}
+        onLiveInput={(v) => {
+          patchLiveLoadout(patchBlueprintParam(liveLoadoutRef.current, def.key, v));
+          scheduleCommitLiveLoadout(220);
+        }}
+      />
+    ));
 
   const copyText = async (txt: string, tag: '1b' | '4b') => {
     try {
@@ -266,7 +375,7 @@ export const GarageBuildDock: React.FC<GarageBuildDockProps> = ({
             </>
           )}
 
-          <span className="whitespace-nowrap text-[10px] min-w-[3.4rem] text-right tabular-nums">{rig.mass.totalMassKg}kg</span>
+          <span ref={massSpanRef} className="whitespace-nowrap text-[10px] min-w-[3.4rem] text-right tabular-nums">{rig.mass.totalMassKg}kg</span>
           <button type="button" onClick={onToggleDock} className="touch-target inline-flex items-center justify-center p-0.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer" title="Collapse/expand dock [H]">
             {dockCollapsed ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>
@@ -369,11 +478,49 @@ export const GarageBuildDock: React.FC<GarageBuildDockProps> = ({
 
           {drawer === 'body' && (
             <div className="flex items-center gap-3 w-full min-w-max">
+              <div className="flex items-center gap-1 shrink-0" title="Indexed Hull Subdivision LOD">
+                <span className="text-[var(--ink-muted)] whitespace-nowrap mr-0.5">LOD</span>
+                {LOD_LEVELS.map((lod) => (
+                  <button
+                    key={lod}
+                    type="button"
+                    onClick={() => {
+                      setLiveHullLod(lod);
+                      flushCommitLiveLoadout();
+                    }}
+                    className={`touch-target inline-flex items-center justify-center px-1.5 py-0.5 rounded-xs border whitespace-nowrap shrink-0 cursor-pointer font-mono ${
+                      (loadout.hullLod ?? 1) === lod
+                        ? 'bg-[var(--accent-gizmo)] text-zinc-950 border-cyan-300 font-semibold'
+                        : 'bg-[var(--surface-control)] border-[var(--border-hairline)] text-[var(--ink-primary)] hover:border-zinc-500'
+                    }`}
+                  >
+                    {`L${lod}`}
+                  </button>
+                ))}
+              </div>
+              <div className="w-px h-4 bg-[var(--border-hairline)] shrink-0" />
+              {HULL_CURVE_SLIDERS.map((sdef) => (
+                <LiveRangeSlider
+                  key={sdef.key}
+                  label={sdef.label}
+                  min={sdef.min}
+                  max={sdef.max}
+                  step={sdef.step}
+                  accentClass="accent-cyan-400"
+                  readValue={(lo) => resolveHullShape(lo.hullShape)[sdef.key]}
+                  formatValue={(v) => `${v.toFixed(sdef.decimals)}m`}
+                  onLiveInput={(v) => {
+                    patchLiveHullShape({ [sdef.key]: v });
+                    scheduleCommitLiveLoadout(220);
+                  }}
+                />
+              ))}
+              <div className="w-px h-4 bg-[var(--border-hairline)] shrink-0" />
               {renderBlueprintSliders(['body', 'bed'])}
-              {loadout.shape && (
+              {(loadout.shape || loadout.hullShape) && (
                 <button
                   type="button"
-                  onClick={() => onUpdateLoadout({ shape: undefined })}
+                  onClick={() => onUpdateLoadout({ shape: undefined, hullShape: undefined })}
                   className="touch-target inline-flex items-center gap-1 px-2 py-0.5 rounded-xs bg-[var(--surface-control)] border border-[var(--border-hairline)] text-[var(--ink-primary)] whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <RotateCcw className="w-3 h-3" /> Reset Shape

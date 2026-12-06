@@ -20,7 +20,7 @@ import type { ArchetypeSpec, VehicleLoadout } from './vehicleSpecs';
 export type HullPanelId =
   | 'nose' | 'hood' | 'fender_fl' | 'fender_fr'
   | 'cab' | 'door_fl' | 'door_fr' | 'door_rl' | 'door_rr'
-  | 'bed' | 'rear_quarters' | 'trunk' | 'liftgate' | 'tail_corner_l' | 'tail_corner_r' | 'tailgate'
+  | 'bed_l' | 'bed_r' | 'rear_quarter_l' | 'rear_quarter_r' | 'trunk' | 'liftgate' | 'tail_corner_l' | 'tail_corner_r' | 'tailgate'
   | 'apron'
   | 'windshield' | 'backlight' | 'glass_door_fl' | 'glass_door_fr' | 'glass_door_rl' | 'glass_door_rr' | 'glass_quarter_l' | 'glass_quarter_r';
 
@@ -40,6 +40,8 @@ export interface IndexedHull {
   faceTags: HullPanelId[];
   /** Mitered inward unit-thickness offset per vertex (multiply by panel thickness). */
   offsets: [number, number, number][];
+  /** Radial wheel arches used to cut the lower body skin. */
+  arches: readonly { cz: number; cy: number; r: number }[];
   stations: number[];
   rows: { side: number; greenhouse: number; across: number; seamRow: number };
 }
@@ -119,7 +121,10 @@ export interface IndexedHullOptions extends MasterHullOptions {
 /** All tessellation density derives from one `lod` integer. */
 export function lodResolution(lod = 1) {
   const l = THREE.MathUtils.clamp(Math.round(lod), 1, 4);
-  return { NS: 2 * l, NG: l, NA1: l, NA2: 2 * l, maxStepM: 0.55 / l, archSegs: 6 * l };
+  // Greenhouse band has 1 lower sill bar row + `NW` glass rows + 1 upper header bar row
+  // so every door and quarter window gets a full 4-sided painted frame at LOD 1..4.
+  const NW = l;
+  return { NS: 2 * l, NW, NG: NW + 2, NA1: l, NA2: 2 * l, maxStepM: 0.55 / l, archSegs: 6 * l };
 }
 
 /** Face normals within this angle count as one direction when mitering offsets. */
@@ -296,7 +301,7 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
   const bodyKind: HullBodyKind = spec.bodyKind ?? 'pickup';
   const frame = resolveFrame(spec, options);
   const planes = computeTruckSlicePlanes(spec);
-  const { NS, NG, NA1, NA2, maxStepM: maxStep, archSegs } = lodResolution(options.lod);
+  const { NS, NW, NG, NA1, NA2, maxStepM: maxStep, archSegs } = lodResolution(options.lod);
   const shape = resolveHullShape(options.shape);
   const t = spec.panelThicknessM;
   /** Thinnest side band allowed over an arch: the skin plus its inner offset must fit. */
@@ -369,12 +374,35 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
   const tailRun = frame.zRearTop - planes.zRear;
   const rearZAt = (y: number): number => planes.zRear + tailRun * clamp((y - frame.ySill) / Math.max(0.1, frame.yRearBelt - frame.ySill), 0, 1);
 
-  // ---- Stations: every seam plane is an exact grid line ----
-  const required: Station[] = [
+  // ---- Stations: every seam plane & window-frame pillar is an exact grid line ----
+  const frameW = 0.055;
+  const zFrontWinRear = planes.zDoorRear + frameW;
+  const zFrontWinFront = planes.zCowl - frameW;
+  const zRearWinFront = planes.zRearDoorRear !== undefined ? planes.zDoorRear - shutHalf - frameW : undefined;
+  const zRearWinRear = planes.zRearDoorRear !== undefined ? planes.zRearDoorRear + frameW : undefined;
+  const quarterAnchorZ = planes.zRearDoorRear ?? planes.zDoorRear;
+  const zQuarterRear = Math.max(planes.zCabBack + frameW, frame.zRoofRear + 0.02);
+  const zQuarterFront = quarterAnchorZ - shutHalf - frameW;
+  const hasQuarterGlass =
+    (bodyKind === 'coupe' || bodyKind === 'minivan' || bodyKind === 'suv' || (spec.id === 'pickup-ext-cab' && !spec.rearDoors)) &&
+    zQuarterFront - zQuarterRear > 0.10;
+
+  const seamStations: number[] = [
     planes.zTailCorner, planes.zCabBack, planes.zCowl, frame.zRoofFront, frame.zRoofRear,
     ...(planes.zRearDoorRear !== undefined ? [planes.zRearDoorRear] : []),
     ...(shutHalf > 0 ? [planes.zDoorRear - shutHalf, planes.zDoorRear + shutHalf] : [planes.zDoorRear]),
-  ].map((z) => ({ z, prio: 2 }));
+  ];
+  const frameStations: number[] = [
+    ...(zFrontWinFront - zFrontWinRear > 0.14 ? [zFrontWinRear, zFrontWinFront] : []),
+    ...(zRearWinFront !== undefined && zRearWinRear !== undefined && zRearWinFront - zRearWinRear > 0.10
+      ? [zRearWinRear, zRearWinFront]
+      : []),
+    ...(hasQuarterGlass ? [zQuarterRear, zQuarterFront] : []),
+  ];
+  const required: Station[] = [
+    ...seamStations.map((z) => ({ z, prio: 3 })),
+    ...frameStations.map((z) => ({ z, prio: 2 })),
+  ];
   for (const a of arches) {
     for (let k = 0; k <= archSegs; k++) required.push({ z: a.cz + a.r * Math.cos((Math.PI * k) / archSegs), prio: 1 });
   }
@@ -411,7 +439,18 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
       return [xInner + rS * Math.cos(th), yWallTop + rS * Math.sin(th)];
     });
     const sideRows = resample(wallPoly(yBot, hasGreenhouse ? yBelt : yWallTop), NS);
-    const greenRows = hasGreenhouse ? resample(wallPoly(yBelt, yWallTop), NG).slice(1) : Array.from({ length: NG }, () => sideRows[NS]);
+    const greenRows: P2[] = hasGreenhouse
+      ? (() => {
+          const ghSpan = yWallTop - yBelt;
+          const barH = Math.min(0.042, ghSpan * 0.2);
+          const yWinBot = yBelt + barH;
+          const yWinTop = yWallTop - barH;
+          const sillRow: P2 = [wallXAt(zs, yWinBot), yWinBot];
+          const winRows = resample(wallPoly(yWinBot, yWinTop), NW).slice(1);
+          const headRow: P2 = [wallXAt(zs, yWallTop), yWallTop];
+          return [sillRow, ...winRows, headRow];
+        })()
+      : Array.from({ length: NG }, () => sideRows[NS]);
     const outerTop = xSeamEff < xInner ? [...arcPoly, ...crownPoly(xInner, xSeamEff).slice(1)] : arcPoly;
     const outerRows = resample(outerTop, NA1).slice(1);
     const innerRows = resample(crownPoly(xSeamEff, 0), NA2).slice(1);
@@ -443,21 +482,31 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
   const tagFor = (zm: number, r: number, side: 0 | 1, station: number): HullPanelId | null => {
     const L = side === 0;
     const sideBand = r < NS;
-    const green = r >= NS && r < NS + NG && greenhouseStations[station] && greenhouseStations[station + 1];
+    const greenBand = r >= NS && r < NS + NG && greenhouseStations[station] && greenhouseStations[station + 1];
+    // Interior glass rows exclude the lower sill bar (`r === NS`) and upper header bar (`r === NS + NG - 1`).
+    const greenGlass = greenBand && r > NS && r < NS + NG - 1;
     const outer = r < seamRow;
     if (zm > planes.zCowl) return outer ? (L ? 'fender_fl' : 'fender_fr') : 'hood';
     if (zm > planes.zCabBack) {
-      if (shutHalf > 0 && (sideBand || green) && Math.abs(zm - planes.zDoorRear) < shutHalf) return null; // shut line
-      const doorBand = sideBand || (green && zm < frame.zRoofFront);
+      if (shutHalf > 0 && (sideBand || greenBand) && Math.abs(zm - planes.zDoorRear) < shutHalf) return null; // shut line
+      const doorBand = sideBand || (greenBand && zm < planes.zCowl);
       const inside = r >= seamRow; // inboard of the pillars
       if (inside && zm > frame.zRoofFront) return 'windshield';
       if (inside && zm < frame.zRoofRear) return 'backlight';
-      // The door opening follows the whole side quad through the sloped A pillar.
-      // Stopping glass at zRoofFront turns that entire triangular side into solid cab.
-      if (green && zm > planes.zDoorRear) return L ? 'glass_door_fl' : 'glass_door_fr';
-      if (green && planes.zRearDoorRear !== undefined && zm > planes.zRearDoorRear) return L ? 'glass_door_rl' : 'glass_door_rr';
-      const quarterAnchorZ = planes.zRearDoorRear ?? planes.zDoorRear;
-      if ((bodyKind === 'coupe' || bodyKind === 'minivan' || bodyKind === 'suv') && green && zm < quarterAnchorZ - 0.04 && zm > Math.max(planes.zCabBack + 0.04, frame.zRoofRear)) {
+      // Door glass is framed on all 4 sides by painted stiles + lower sill bar + upper header bar.
+      if (greenBand && zm > planes.zDoorRear) {
+        if (greenGlass && zFrontWinFront - zFrontWinRear > 0.14 && zm > zFrontWinRear && zm < zFrontWinFront) {
+          return L ? 'glass_door_fl' : 'glass_door_fr';
+        }
+        return L ? 'door_fl' : 'door_fr';
+      }
+      if (greenBand && planes.zRearDoorRear !== undefined && zm > planes.zRearDoorRear) {
+        if (greenGlass && zRearWinFront !== undefined && zRearWinRear !== undefined && zRearWinFront - zRearWinRear > 0.10 && zm > zRearWinRear && zm < zRearWinFront) {
+          return L ? 'glass_door_rl' : 'glass_door_rr';
+        }
+        return L ? 'door_rl' : 'door_rr';
+      }
+      if (hasQuarterGlass && greenGlass && zm > zQuarterRear && zm < zQuarterFront) {
         return L ? 'glass_quarter_l' : 'glass_quarter_r';
       }
       if (doorBand && zm > planes.zDoorRear) return L ? 'door_fl' : 'door_fr';
@@ -467,15 +516,15 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
     if (bodyKind === 'pickup') {
       // Pickup bed is open on top: only the bed rails (outer) and tailgate/corners exist, no deck lid.
       if (!outer) return null;
-      if (zm > planes.zTailCorner) return 'bed';
+      if (zm > planes.zTailCorner) return L ? 'bed_l' : 'bed_r';
       return L ? 'tail_corner_l' : 'tail_corner_r';
     }
     if (bodyKind === 'minivan' || bodyKind === 'suv') {
-      return outer ? 'rear_quarters' : 'liftgate';
+      return outer ? (L ? 'rear_quarter_l' : 'rear_quarter_r') : 'liftgate';
     }
     // Coupe / Sedan trunk deck behind cabin
     if (!outer) return 'trunk';
-    if (zm > planes.zTailCorner) return 'rear_quarters';
+    if (zm > planes.zTailCorner) return L ? 'rear_quarter_l' : 'rear_quarter_r';
     return L ? 'tail_corner_l' : 'tail_corner_r';
   };
   for (let s = 0; s + 1 < stations.length; s++) {
@@ -539,15 +588,31 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
   const offsets = normals.map((fns) => computeUnitThicknessOffset(fns));
 
   return {
-    spec, frame, planes, positions, triangles, faceTags, offsets, stations,
+    spec, frame, planes, positions, triangles, faceTags, offsets, arches, stations,
     rows: { side: NS, greenhouse: NG, across: NA1 + NA2, seamRow },
   };
 }
 
-/** Closed solid for one panel: outer skin + shared-offset inner skin + jamb walls on its boundary. */
+/** Closed solid for one panel: outer skin + per-panel mitered inner skin + jamb walls on its boundary. */
 export function buildPanelSolid(hull: IndexedHull, id: HullPanelId, thicknessM = hull.spec.panelThicknessM): PanelSolid | null {
   const faces = hull.triangles.filter((_, i) => hull.faceTags[i] === id);
   if (faces.length === 0) return null;
+  // Compute per-panel inward offsets so adjacent panels (e.g. bed rail vs cab step) don't bleed normals.
+  const panelNorms = new Map<number, [number, number, number]>();
+  for (const [a, b, c] of faces) {
+    const pa = hull.positions[a], pb = hull.positions[b], pc = hull.positions[c];
+    const ux = pb[0] - pa[0], uy = pb[1] - pa[1], uz = pb[2] - pa[2];
+    const vx = pc[0] - pa[0], vy = pc[1] - pa[1], vz = pc[2] - pa[2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const len = Math.hypot(nx, ny, nz);
+    if (len < 1e-9) continue;
+    const inx = -nx / len, iny = -ny / len, inz = -nz / len;
+    for (const g of [a, b, c]) {
+      const acc = panelNorms.get(g);
+      if (acc) { acc[0] += inx; acc[1] += iny; acc[2] += inz; }
+      else panelNorms.set(g, [inx, iny, inz]);
+    }
+  }
   const local = new Map<number, number>();
   const positions: [number, number, number][] = [];
   const sourceIds: number[] = [];
@@ -560,7 +625,10 @@ export function buildPanelSolid(hull: IndexedHull, id: HullPanelId, thicknessM =
   const inner = (g: number): number => {
     let l = innerMap.get(g);
     if (l === undefined) {
-      const p = hull.positions[g], o = hull.offsets[g];
+      const p = hull.positions[g];
+      const acc = panelNorms.get(g);
+      const len = acc ? Math.hypot(acc[0], acc[1], acc[2]) : 0;
+      const o: [number, number, number] = len > 1e-9 ? [acc![0] / len, acc![1] / len, acc![2] / len] : hull.offsets[g];
       l = positions.push([p[0] + o[0] * thicknessM, p[1] + o[1] * thicknessM, p[2] + o[2] * thicknessM]) - 1;
       sourceIds.push(-1 - g);
       innerMap.set(g, l);
@@ -588,41 +656,112 @@ export function buildAllPanelSolids(hull: IndexedHull): PanelSolid[] {
   return ids.map((id) => buildPanelSolid(hull, id)).filter((p): p is PanelSolid => p !== null);
 }
 
-export function panelSolidToGeometry(solid: PanelSolid): THREE.BufferGeometry {
+export interface HullPanelBounds {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
+  outerAvgNormal: [number, number, number];
+}
+
+/** Computes exact world-space bounding box and mean outward normal for any tagged panel in `hull`. */
+export function computeHullPanelBounds(hull: IndexedHull, id: HullPanelId): HullPanelBounds | null {
+  let minX = Infinity, maxX = -Infinity;
+  let minY = Infinity, maxY = -Infinity;
+  let minZ = Infinity, maxZ = -Infinity;
+  let nx = 0, ny = 0, nz = 0;
+  let count = 0;
+  for (let i = 0; i < hull.triangles.length; i++) {
+    if (hull.faceTags[i] !== id) continue;
+    const tri = hull.triangles[i];
+    const n = computeUnitFaceNormal([hull.positions[tri[0]], hull.positions[tri[1]], hull.positions[tri[2]]]);
+    if (n) { nx += n[0]; ny += n[1]; nz += n[2]; }
+    for (const vi of tri) {
+      const p = hull.positions[vi];
+      if (p[0] < minX) minX = p[0];
+      if (p[0] > maxX) maxX = p[0];
+      if (p[1] < minY) minY = p[1];
+      if (p[1] > maxY) maxY = p[1];
+      if (p[2] < minZ) minZ = p[2];
+      if (p[2] > maxZ) maxZ = p[2];
+    }
+    count++;
+  }
+  if (count === 0) return null;
+  const len = Math.hypot(nx, ny, nz) || 1;
+  return { minX, maxX, minY, maxY, minZ, maxZ, outerAvgNormal: [nx / len, ny / len, nz / len] };
+}
+
+/**
+ * Converts a closed 2-manifold `PanelSolid` to a non-indexed `BufferGeometry` with:
+ * - Hard split flat normals on all jamb walls and inner faces.
+ * - Crease-angle smooth shared outer-skin vertex normals (eliminating diagonal quad shading stripes
+ *   at LOD 1 while keeping sharp feature creases crisp, and full smooth curvature at LOD 2..4).
+ */
+export function panelSolidToGeometry(solid: PanelSolid, lod = 1): THREE.BufferGeometry {
   const posFlat = solid.positions.flat();
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(posFlat, 3));
   geo.setIndex(solid.triangles.flat());
-  // Flat shading look for hard jambs & inner faces; smooth normals computed only on exterior skin.
   const flat = geo.toNonIndexed();
   flat.computeVertexNormals();
   geo.dispose();
 
-  const outerIdx: number[] = [];
-  const isOuterTri: boolean[] = new Array(solid.triangles.length);
-  for (let t = 0; t < solid.triangles.length; t++) {
+  const triCount = solid.triangles.length;
+  const isOuterTri = new Uint8Array(triCount);
+  const faceNormals: ([number, number, number] | null)[] = new Array(triCount);
+  const vertToOuterTris = new Map<number, number[]>();
+
+  for (let t = 0; t < triCount; t++) {
     const [a, b, c] = solid.triangles[t];
     const outer = solid.sourceIds[a] >= 0 && solid.sourceIds[b] >= 0 && solid.sourceIds[c] >= 0;
-    isOuterTri[t] = outer;
-    if (outer) outerIdx.push(a, b, c);
-  }
-  if (outerIdx.length > 0) {
-    const smoothOuter = new THREE.BufferGeometry();
-    smoothOuter.setAttribute('position', new THREE.Float32BufferAttribute(posFlat, 3));
-    smoothOuter.setIndex(outerIdx);
-    smoothOuter.computeVertexNormals();
-    const smoothNrm = smoothOuter.attributes.normal as THREE.BufferAttribute;
-    const dstNrm = flat.attributes.normal as THREE.BufferAttribute;
-    for (let t = 0; t < solid.triangles.length; t++) {
-      if (!isOuterTri[t]) continue;
-      const [a, b, c] = solid.triangles[t];
-      const base = t * 3;
-      dstNrm.setXYZ(base, smoothNrm.getX(a), smoothNrm.getY(a), smoothNrm.getZ(a));
-      dstNrm.setXYZ(base + 1, smoothNrm.getX(b), smoothNrm.getY(b), smoothNrm.getZ(b));
-      dstNrm.setXYZ(base + 2, smoothNrm.getX(c), smoothNrm.getY(c), smoothNrm.getZ(c));
+    if (!outer) continue;
+    isOuterTri[t] = 1;
+    const n = computeUnitFaceNormal([solid.positions[a], solid.positions[b], solid.positions[c]]);
+    faceNormals[t] = n;
+    if (!n) continue;
+    for (const v of [a, b, c]) {
+      let list = vertToOuterTris.get(v);
+      if (!list) {
+        list = [];
+        vertToOuterTris.set(v, list);
+      }
+      list.push(t);
     }
-    dstNrm.needsUpdate = true;
-    smoothOuter.dispose();
   }
+
+  const creaseDeg = lod <= 1 ? 32 : 62;
+  const creaseCos = Math.cos(THREE.MathUtils.degToRad(creaseDeg));
+  const dstNrm = flat.attributes.normal as THREE.BufferAttribute;
+
+  for (let t = 0; t < triCount; t++) {
+    if (!isOuterTri[t]) continue;
+    const nt = faceNormals[t];
+    if (!nt) continue;
+    const tri = solid.triangles[t];
+    const base = t * 3;
+    for (let corner = 0; corner < 3; corner++) {
+      const v = tri[corner];
+      const neighbors = vertToOuterTris.get(v);
+      if (!neighbors || neighbors.length <= 1) continue;
+      let sx = 0, sy = 0, sz = 0;
+      for (const u of neighbors) {
+        const nu = faceNormals[u];
+        if (!nu) continue;
+        if (nt[0] * nu[0] + nt[1] * nu[1] + nt[2] * nu[2] >= creaseCos) {
+          sx += nu[0];
+          sy += nu[1];
+          sz += nu[2];
+        }
+      }
+      const len = Math.hypot(sx, sy, sz);
+      if (len > 1e-8) {
+        dstNrm.setXYZ(base + corner, sx / len, sy / len, sz / len);
+      }
+    }
+  }
+  dstNrm.needsUpdate = true;
   return flat;
 }

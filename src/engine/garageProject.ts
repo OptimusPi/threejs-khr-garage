@@ -11,6 +11,7 @@ import type { TestPadGravityId, TestVehicleSource } from './testPadInput';
 import type { TestWorldId } from '../worlds/speedway/worldMath';
 import type { SerializedPaintSession } from './paintSegmenter';
 import type { TraceShellState } from './shellTracer';
+import { HULL_SHAPE_RANGES, type HullShapeSpec } from './indexedHull';
 
 export const GARAGE_PROJECT_STORAGE_KEY = 'kolmo.garage.project.v1';
 export const GARAGE_PROJECT_IDB_NAME = 'kolmo.garage.idb.v2';
@@ -153,6 +154,21 @@ export function sanitizeLoadout(raw: unknown): VehicleLoadout {
       : DEFAULT_LOADOUT.thrusterThrustN,
     seatStyle,
     mirrorStyle,
+    hullLod: isFiniteNum(obj.hullLod)
+      ? (clamp(Math.round(obj.hullLod), 1, 4) as 1 | 2 | 3 | 4)
+      : (DEFAULT_LOADOUT.hullLod ?? 1),
+    ...(obj.hullShape && typeof obj.hullShape === 'object'
+      ? {
+          hullShape: Object.fromEntries(
+            (Object.keys(HULL_SHAPE_RANGES) as (keyof HullShapeSpec)[])
+              .filter((k) => isFiniteNum((obj.hullShape as Record<string, unknown>)[k]))
+              .map((k) => {
+                const [lo, hi] = HULL_SHAPE_RANGES[k];
+                return [k, clamp((obj.hullShape as Record<string, number>)[k], lo, hi)];
+              }),
+          ) as Partial<HullShapeSpec>,
+        }
+      : {}),
     ...(typeof obj.fourDoor === 'boolean' ? { fourDoor: obj.fourDoor } : {}),
     ...(typeof obj.bodyColorHex === 'string' && /^#?[0-9a-fA-F]{6}$/.test(obj.bodyColorHex)
       ? { bodyColorHex: obj.bodyColorHex }

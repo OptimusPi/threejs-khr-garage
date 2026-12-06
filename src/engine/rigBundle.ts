@@ -364,6 +364,7 @@ export function rigToKhrBundle(rig: BuiltVehicleRig, consumeRigRoot = false): Kh
     wheels,
     propellers,
     sockets,
+    socketPoses: {},
     totalDynamicMass,
     centerOfMass: [comWorld.x, comWorld.y, comWorld.z],
     ...(tune ? { tune } : {}),

@@ -18,18 +18,12 @@ import {
   type VehicleLoadout,
 } from './vehicleSpecs';
 import { STATION_GAUGE } from './vehicleBlueprint';
-import { buildExtCabTruckSpecOverrides } from './archetypes/pickupTruckExtCab';
 import { computeCompositeMass, disposeObjectTree, volumeCentroid, type PartMassItem } from './massInertia';
 import {
   buildLoftedCenterSolid,
-  buildMiteredQuadFrame,
-  buildQuadShellGeometry,
   computeUnitFaceNormal,
   buildQuadShellMesh,
-  buildSharedShellOffsetMap,
   mirrorFacesX,
-  translateFaces,
-  tryMiteredQuadFrame,
   type ShellFace,
   type Vec3,
 } from './cadLoft';
@@ -39,14 +33,22 @@ import {
   extrudeCoplanarPolygon3D,
   filletPolygon2D,
   makePlaneBasis3D,
-  triangulateCoplanarShapeToFaces3D,
   type Vec2,
 } from './shapeCad';
 import { applyKolmogorovTuneToRig } from './kolmogorovTune';
 import { buildWheelPuckGroup } from './wheelMaker';
-import { buildPickupTruck2Door } from './archetypes/pickupTruck2Door';
-import { HULL_GLASS_IDS, buildIndexedHull, buildPanelSolid, panelSolidToGeometry, type HullPanelId, type IndexedHull } from './indexedHull';
-import { DEFAULT_TRUCK_SPEC, type TruckSpec } from './truckSpec';
+import {
+  HULL_GLASS_IDS,
+  archetypeSpecToTruckSpec,
+  buildIndexedHull,
+  buildPanelSolid,
+  computeHullPanelBounds,
+  panelSolidToGeometry,
+  type HullPanelId,
+  type HullShapeSpec,
+  type IndexedHull,
+} from './indexedHull';
+import { DOOR_SHUT_LINE_M, type TruckSpec } from './truckSpec';
 
 export interface BuiltVehicleRig {
   root: THREE.Group;
@@ -138,9 +140,10 @@ function buildFilletedPlateMesh(
   const m = buildExtrudedShapeMesh(
     name,
     shape,
-    makePlaneBasis3D([pos[0], pos[1], pos[2] - d * 0.5], [1, 0, 0], [0, 1, 0]),
+    makePlaneBasis3D([pos[0], pos[1], pos[2]], [1, 0, 0], [0, 1, 0]),
     d,
     mat,
+    { offsetMode: 'centered' },
   );
   return m;
 }
@@ -559,106 +562,6 @@ function slicePolylineStops(
   return uniqueZ.map((z) => ({ z, y: evalPolylineY(pts, z) }));
 }
 
-/**
- * Builds a left-side (`+X` outward) planar body skin over `[zStart..zEnd]` via `THREE.Shape` +
- * `ShapeUtils.triangulateShape` (`triangulateCoplanarShapeToFaces3D`), preserving exact arch cutout
- * vertices and exact boundary `topZStops` without slicing redundant vertical columns across the panel.
- */
-function buildSideSkinShapeFacesWithArches(
-  zStart: number,
-  zEnd: number,
-  yBotAt: (z: number) => number,
-  yTopAt: (z: number) => number,
-  xAt: (z: number, y: number) => number,
-  arches: readonly ArchSpan[],
-  zBodyMin: number,
-  zBodyMax: number,
-  topExtraZStops: readonly number[] = [],
-  zTopStart = zStart
-): ShellFace[] {
-  if (zEnd - zStart < 1e-4) return [];
-  const masterPts = buildMasterArchPolyline(zBodyMin, zBodyMax, arches, yBotAt);
-  const botStops = slicePolylineStops(masterPts, zStart, zEnd);
-
-  const topZRaw = [zTopStart, ...topExtraZStops.filter((z) => z > zTopStart + 1e-4 && z < zEnd - 1e-4), zEnd].sort((a, b) => a - b);
-  const topZ: number[] = [];
-  for (const z of topZRaw) {
-    if (topZ.length === 0 || z - topZ[topZ.length - 1] > 1e-4) topZ.push(z);
-  }
-
-  // CCW outer loop viewed from +X: bottom edge zEnd -> zStart, then top edge zTopStart -> zEnd
-  const loop3D: Vec3[] = [];
-  for (let i = botStops.length - 1; i >= 0; i--) {
-    const s = botStops[i];
-    const yt = yTopAt(s.z);
-    const yb = Math.min(s.y, yt - U);
-    loop3D.push([xAt(s.z, yb), yb, s.z]);
-  }
-  for (let i = 0; i < topZ.length; i++) {
-    const z = topZ[i];
-    const yt = yTopAt(z);
-    loop3D.push([xAt(z, yt), yt, z]);
-  }
-
-  return triangulateCoplanarShapeToFaces3D(loop3D, [], [1, 0, 0]);
-}
-
-/**
- * True in-plane window frame built via `THREE.Shape` outer contour + `THREE.Path` inner glass hole.
- */
-function buildSymmetricWindowFrame(
-  xBot: number,
-  yBot: number,
-  zBot: number,
-  xTop: number,
-  yTop: number,
-  zTop: number,
-  frameW: number,
-  rearFacing: boolean
-): { frameFaces: ShellFace[]; glassFace: ShellFace } {
-  const O0: Vec3 = rearFacing ? [xBot, yBot, zBot] : [-xBot, yBot, zBot];
-  const O1: Vec3 = rearFacing ? [-xBot, yBot, zBot] : [xBot, yBot, zBot];
-  const O2: Vec3 = rearFacing ? [-xTop, yTop, zTop] : [xTop, yTop, zTop];
-  const O3: Vec3 = rearFacing ? [xTop, yTop, zTop] : [-xTop, yTop, zTop];
-  const { frameFaces, innerQuad } = buildMiteredQuadFrame(O0, O1, O2, O3, frameW);
-  return { frameFaces, glassFace: innerQuad };
-}
-
-/** Dropped pickup backlight with explicit zero-T-junction mitered quads on the backlight plane. */
-function buildPickupRearWindowFrame(
-  xBot: number,
-  sideBottomY: number,
-  droppedBottomY: number,
-  zBot: number,
-  xTop: number,
-  yTop: number,
-  zTop: number,
-  frameW: number
-): { frameFaces: ShellFace[]; glassFace: ShellFace } {
-  const dySpan = Math.max(1e-4, yTop - sideBottomY);
-  const zDrop = zBot + ((droppedBottomY - sideBottomY) * (zTop - zBot)) / dySpan;
-  const base = buildSymmetricWindowFrame(xBot, droppedBottomY, zDrop, xTop, yTop, zTop, frameW, true);
-  if (base.glassFace.length !== 4) return base;
-  const [I0, I1, I2, I3] = base.glassFace;
-  const O_RB: Vec3 = [xBot, sideBottomY, zBot];
-  const O_RD: Vec3 = [I0[0], droppedBottomY, zDrop];
-  const O_LD: Vec3 = [I1[0], droppedBottomY, zDrop];
-  const O_LB: Vec3 = [-xBot, sideBottomY, zBot];
-  const O_LT: Vec3 = [-xTop, yTop, zTop];
-  const O_RT: Vec3 = [xTop, yTop, zTop];
-  return {
-    frameFaces: [
-      [O_RD, O_LD, I1, I0],
-      [O_LD, O_LB, I1],
-      [O_LB, O_LT, I2, I1],
-      [O_LT, O_RT, I3, I2],
-      [O_RT, O_RB, I0, I3],
-      [O_RB, O_RD, I0],
-    ],
-    glassFace: base.glassFace,
-  };
-}
-
 function buildUnifiedChassisShell(
   g: StationGrid,
   zStart: number,
@@ -865,43 +768,184 @@ export function resolveArchetypeSpec(loadout: VehicleLoadout): ArchetypeSpec {
   return next;
 }
 
-function resolvePickupTruckSpec(spec: ArchetypeSpec, loadout: VehicleLoadout): TruckSpec {
-  const wheelbaseScale = loadout.wheelbaseScale;
-  const trackScale = loadout.trackScale;
-  const ext = loadout.archetype === 'pickup-ext';
-  return {
-    ...DEFAULT_TRUCK_SPEC,
-    ...(ext ? buildExtCabTruckSpecOverrides(!!loadout.fourDoor) : {}),
-    lengthM: spec.lengthM * wheelbaseScale,
-    widthM: spec.widthM * trackScale,
-    chassisBottomY: spec.chassisBottomY,
-    beltlineY: spec.beltlineY,
-    roofY: spec.roofY,
-    hoodLenM: spec.hoodLenM * wheelbaseScale,
-    cabLenM: spec.cabLenM * wheelbaseScale,
-    bedLenM: spec.rearLenM * wheelbaseScale,
-    tailCornerLenM: DEFAULT_TRUCK_SPEC.tailCornerLenM * wheelbaseScale,
-    hoodSlopeDeg: spec.hoodSlopeDeg,
-    windshieldDeg: spec.windshieldDeg,
-    backlightDeg: spec.backlightDeg,
-    tumblehomeDeg: spec.tumblehomeDeg,
-    approachDeg: spec.approachDeg,
-    departureDeg: spec.departureDeg,
-    noseTaperRatio: spec.noseTaperRatio,
-    tailTaperRatio: spec.tailTaperRatio,
-    rockerTuckM: spec.rockerTuckM,
-    tailgateRakeDeg: spec.tailRakeDeg,
-    frontAxleZ: spec.axleZList[0] * wheelbaseScale,
-    rearAxleZ: spec.axleZList[spec.axleZList.length - 1] * wheelbaseScale,
-    panelThicknessM: VEHICLE_GAUGE.bodyPanelThicknessM,
-    baseMassKg: spec.baseMassKg,
-    engineHp: spec.engineHp,
-  };
-}
-
 export interface BuildVehicleOptions {
   useIndexedHull?: boolean;
   hullLod?: number;
+  shape?: Partial<HullShapeSpec>;
+}
+
+/**
+ * Builds a closed 2-manifold 0°-vertical roll-down window prism at `xCenter` whose `(z, y)`
+ * silhouette matches the exact `indexedHull` glass opening (including sloped A-pillar cuts).
+ */
+function buildVerticalGlassPrismFromHull(
+  hull: IndexedHull,
+  glassId: HullPanelId,
+  xCenter: number,
+  thicknessM: number,
+  pivot: readonly [number, number, number],
+  sideSign: 1 | -1,
+): THREE.BufferGeometry | null {
+  const tris: [number, number, number][] = [];
+  for (let i = 0; i < hull.triangles.length; i++) {
+    if (hull.faceTags[i] === glassId) tris.push(hull.triangles[i]);
+  }
+  if (tris.length === 0) return null;
+
+  const halfT = thicknessM * 0.5;
+  const xOuter = xCenter + sideSign * halfT;
+  const xInner = xCenter - sideSign * halfT;
+
+  const directed = new Set<string>();
+  for (const [a, b, c] of tris) {
+    directed.add(`${a},${b}`);
+    directed.add(`${b},${c}`);
+    directed.add(`${c},${a}`);
+  }
+
+  const pos: number[] = [];
+  const pushTri = (p0: [number, number, number], p1: [number, number, number], p2: [number, number, number]) => {
+    pos.push(
+      p0[0] - pivot[0], p0[1] - pivot[1], p0[2] - pivot[2],
+      p1[0] - pivot[0], p1[1] - pivot[1], p1[2] - pivot[2],
+      p2[0] - pivot[0], p2[1] - pivot[1], p2[2] - pivot[2],
+    );
+  };
+
+  for (const [a, b, c] of tris) {
+    const pa = hull.positions[a], pb = hull.positions[b], pc = hull.positions[c];
+    const oa: [number, number, number] = [xOuter, pa[1], pa[2]];
+    const ob: [number, number, number] = [xOuter, pb[1], pb[2]];
+    const oc: [number, number, number] = [xOuter, pc[1], pc[2]];
+    const ia: [number, number, number] = [xInner, pa[1], pa[2]];
+    const ib: [number, number, number] = [xInner, pb[1], pb[2]];
+    const ic: [number, number, number] = [xInner, pc[1], pc[2]];
+
+    pushTri(oa, ob, oc);
+    pushTri(ia, ic, ib);
+
+    for (const [u, v] of [[a, b], [b, c], [c, a]] as const) {
+      if (directed.has(`${v},${u}`)) continue;
+      const pu = hull.positions[u], pv = hull.positions[v];
+      const ou: [number, number, number] = [xOuter, pu[1], pu[2]];
+      const ov: [number, number, number] = [xOuter, pv[1], pv[2]];
+      const iu: [number, number, number] = [xInner, pu[1], pu[2]];
+      const iv: [number, number, number] = [xInner, pv[1], pv[2]];
+      pushTri(ov, ou, iu);
+      pushTri(ov, iu, iv);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.computeVertexNormals();
+  geo.computeBoundingBox();
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+/**
+ * Builds the pickup orange inner bed tub (floor with ribs, front wall, inner side walls,
+ * and smooth rear wheelhouse humps tucked cleanly under the bed-rail lip) directly from `IndexedHull`.
+ */
+function buildIndexedBedTubMesh(hull: IndexedHull, mat: THREE.Material): THREE.Group {
+  const { spec, frame, planes, arches } = hull;
+  const tubClear = 0.003;
+  const wallT = spec.bedWallThicknessM;
+  const zTubRear = frame.zRearTop + spec.panelThicknessM + tubClear;
+  const zTubFront = planes.zCabBack - wallT - tubClear;
+  const rearArch = arches[0];
+  const rawZStops = [zTubRear, zTubFront];
+  if (rearArch) {
+    for (let k = 0; k <= 8; k++) {
+      const z = rearArch.cz + rearArch.r * Math.cos((Math.PI * k) / 8);
+      if (z > zTubRear + 1e-4 && z < zTubFront - 1e-4) rawZStops.push(z);
+    }
+    if (rearArch.cz > zTubRear + 1e-4 && rearArch.cz < zTubFront - 1e-4) rawZStops.push(rearArch.cz);
+  }
+  rawZStops.sort((a, b) => a - b);
+  const zStops: number[] = [];
+  for (const z of rawZStops) {
+    if (zStops.length === 0 || z - zStops[zStops.length - 1] > 1e-4) zStops.push(z);
+  }
+
+  const xWall = Math.max(0.24, planes.xSeam - tubClear);
+  const humpInner = Math.max(0.12, Math.min(frame.xWellIn, xWall - frame.wheelWidth * 0.58));
+  const xStops = [-xWall, -humpInner, 0, humpInner, xWall];
+
+  const archYAt = (z: number): number => {
+    if (!rearArch) return frame.ySill;
+    const dz = Math.abs(z - rearArch.cz);
+    return dz < rearArch.r ? rearArch.cy + Math.sqrt(rearArch.r * rearArch.r - dz * dz) : frame.ySill;
+  };
+  const railLipYAt = (z: number): number => {
+    const t = THREE.MathUtils.clamp((planes.zCabBack - z) / Math.max(0.08, planes.zCabBack - frame.zRearTop), 0, 1);
+    return frame.beltY + (frame.yRearBelt - frame.beltY) * t - spec.panelThicknessM - tubClear;
+  };
+  const floorAt = (x: number, z: number): number => {
+    const t = THREE.MathUtils.clamp((Math.abs(x) - humpInner) / Math.max(0.02, xWall - humpInner), 0, 1);
+    const smooth = t * t * (3 - 2 * t);
+    const maxHumpY = railLipYAt(z) - 0.04;
+    const humpY = Math.min(maxHumpY, Math.max(frame.bedFloorY, archYAt(z) + wallT * 0.65));
+    return frame.bedFloorY + (humpY - frame.bedFloorY) * smooth;
+  };
+  const orientQuad = (pts: [Vec3, Vec3, Vec3, Vec3], hint: Vec3): ShellFace => {
+    const n = computeUnitFaceNormal(pts);
+    if (!n) return pts;
+    return n[0] * hint[0] + n[1] * hint[1] + n[2] * hint[2] >= 0 ? pts : [pts[0], pts[3], pts[2], pts[1]];
+  };
+
+  const faces: ShellFace[] = [];
+  for (let zi = 0; zi + 1 < zStops.length; zi++) {
+    const z0 = zStops[zi], z1 = zStops[zi + 1];
+    for (let xi = 0; xi + 1 < xStops.length; xi++) {
+      const x0 = xStops[xi], x1 = xStops[xi + 1];
+      faces.push(orientQuad([
+        [x0, floorAt(x0, z0), z0],
+        [x1, floorAt(x1, z0), z0],
+        [x1, floorAt(x1, z1), z1],
+        [x0, floorAt(x0, z1), z1],
+      ], [0, 1, 0]));
+    }
+    faces.push(
+      orientQuad([
+        [xWall, floorAt(xWall, z0), z0],
+        [xWall, railLipYAt(z0), z0],
+        [xWall, railLipYAt(z1), z1],
+        [xWall, floorAt(xWall, z1), z1],
+      ], [-1, 0, 0]),
+      orientQuad([
+        [-xWall, floorAt(-xWall, z0), z0],
+        [-xWall, railLipYAt(z0), z0],
+        [-xWall, railLipYAt(z1), z1],
+        [-xWall, floorAt(-xWall, z1), z1],
+      ], [1, 0, 0]),
+    );
+  }
+  for (let xi = 0; xi + 1 < xStops.length; xi++) {
+    const x0 = xStops[xi], x1 = xStops[xi + 1];
+    faces.push(orientQuad([
+      [x0, floorAt(x0, zTubFront), zTubFront],
+      [x1, floorAt(x1, zTubFront), zTubFront],
+      [x1, railLipYAt(zTubFront), zTubFront],
+      [x0, railLipYAt(zTubFront), zTubFront],
+    ], [0, 0, -1]));
+  }
+
+  const tubGroup = new THREE.Group();
+  tubGroup.name = 'bed_tub';
+  tubGroup.add(buildQuadShellMesh('bed_tub_shell', faces, wallT * 0.5, mat, 'static_part'));
+
+  // Crisp longitudinal bed-floor stiffening ribs matching `refs/kolmogorov-pickup-rear.jpg`
+  const ribLen = Math.max(0.2, zTubFront - zTubRear - 0.08);
+  const ribZ = (zTubFront + zTubRear) * 0.5;
+  const ribCount = 5;
+  for (let i = 0; i < ribCount; i++) {
+    const u = ribCount > 1 ? (i / (ribCount - 1)) * 2 - 1 : 0;
+    const rx = u * Math.max(0.08, humpInner - 0.06);
+    tubGroup.add(boxMesh(`bed_rib_${i}`, [0.028, 0.016, ribLen], [rx, frame.bedFloorY + 0.009, ribZ], mat));
+  }
+  return tubGroup;
 }
 
 export function buildProceduralVehicle(
@@ -910,52 +954,54 @@ export function buildProceduralVehicle(
   options: BuildVehicleOptions = {}
 ): BuiltVehicleRig {
   const spec = resolveArchetypeSpec(loadout);
-
+  const hullLod = THREE.MathUtils.clamp(Math.round(options.hullLod ?? loadout.hullLod ?? 1), 1, 4) as 1 | 2 | 3 | 4;
   const flat = loadout.finish === 'kolmo-flat';
   const glossy = loadout.finish === 'factory-gloss';
   const coated = loadout.finish === 'cad-harlequin' || glossy;
   const bodyRough = glossy ? 0.24 : loadout.finish === 'matte-primer' ? 0.84 : loadout.finish === 'kolmo-flat' ? 0.72 : 0.38;
-  const bodyMetal = glossy ? 0.44 : loadout.finish === 'cad-harlequin' ? 0.18 : 0.12;
-  const bodyClearcoat = glossy ? 0.58 : coated ? 0.34 : 0;
+  const bodyMetal = glossy ? 0.44 : loadout.finish === 'cad-harlequin' ? 0.16 : 0.12;
+  const bodyClearcoat = glossy ? 0.58 : coated ? 0.32 : 0;
 
   const g = buildStationGrid(spec, loadout);
   const {
-    L, W, halfW, wheelR, wheelW, liftY, floorY, ySill, beltY, yNoseBelt, roofY,
+    L, W, halfW, wheelR, wheelW, floorY, ySill, beltY, yNoseBelt, roofY,
     zFront, zCowl, zRoofFront, zRoofRear, zCabBack, zRear,
-    xOut, xSill, xNoseOut, xTailOut, xSeam, xSeamFront, xSeamRear, xRoofOut, xRoofIn, xWellIn,
+    xOut, xSill, xTailOut, xSeam, xSeamFront, xSeamRear, xRoofOut, xWellIn,
     yRearBelt, zRearTop, wallT,
-    axlesZ, hubY, sag, frontArch, rearArches, yBeltAtFrontClip, yBeltAtRearClip, xSeamAt, xOutAt, xOutAtY,
+    axlesZ, hubY, sag, xOutAt,
   } = g;
 
-  const basePickupSpec = resolvePickupTruckSpec(spec, loadout);
-  const pickupSpec: TruckSpec = {
-    ...basePickupSpec,
+  const baseHullSpec = archetypeSpecToTruckSpec(spec, loadout);
+  const hullSpec: TruckSpec = {
+    ...baseHullSpec,
     frontAxleZ: axlesZ[0],
     rearAxleZ: axlesZ[axlesZ.length - 1],
+    panelThicknessM: wallT,
   };
-  const pickupHullOptions = {
-        wheelRadius: wheelR,
-        wheelWidth: wheelW,
-        hubY,
-        contactY: g.contactY,
-        floorY,
-        ySill,
-        beltY,
-        roofY,
-        yNoseBelt,
-        yRearBelt,
-        zRearTop,
-        zRoofFront,
-        zRoofRear,
-        xRoofOut,
-        xWellIn,
-        moonroof: loadout.moonroof,
-      };
-  const pickup = isPickupArchetype(spec.id) ? buildPickupTruck2Door(pickupSpec, pickupHullOptions) : null;
-  const indexedHull =
-    pickup && options.useIndexedHull
-      ? buildIndexedHull(pickupSpec, { ...pickupHullOptions, lod: options.hullLod ?? 1 })
-      : null;
+  const hullShapeMerged: Partial<HullShapeSpec> | undefined =
+    loadout.hullShape || options.shape ? { ...loadout.hullShape, ...options.shape } : undefined;
+  const indexedHull: IndexedHull = buildIndexedHull(hullSpec, {
+    wheelRadius: wheelR,
+    wheelWidth: wheelW,
+    hubY,
+    contactY: g.contactY,
+    floorY,
+    ySill,
+    beltY,
+    roofY,
+    yNoseBelt,
+    yRearBelt,
+    zRearTop,
+    zRoofFront,
+    zRoofRear,
+    xRoofOut,
+    xWellIn,
+    moonroof: loadout.moonroof,
+    lod: hullLod,
+    shape: hullShapeMerged,
+  });
+  const planes = indexedHull.planes;
+  const frame = indexedHull.frame;
 
   const root = new THREE.Group();
   root.name = `Kolmogorov_${spec.shortLabel.replace(/[^a-zA-Z0-9]+/g, '_')}`;
@@ -975,9 +1021,18 @@ export function buildProceduralVehicle(
       clearcoat: bodyClearcoat,
       clearcoatRoughness: glossy ? 0.16 : 0.28,
     });
-  const glassMat = makeMat('Mat_Glass', 0x93c5fd, flat, { roughness: 0.08, metalness: 0.1, transparent: true, opacity: 0.34 });
-  const mirrorPlaneMat = makeMat('Mat_MirrorPlane', 0xe2e8f0, flat, { roughness: 0.04, metalness: 0.96 });
-  const trimMat = makeMat('Mat_TrimDark', 0x18181b, flat, { roughness: 0.65 });
+  const glassMat = makeMat('Mat_Glass', 0x93c5fd, false, {
+    roughness: 0.08,
+    metalness: 0.1,
+    transparent: true,
+    opacity: 0.34,
+  });
+  glassMat.depthWrite = false;
+  glassMat.polygonOffset = true;
+  glassMat.polygonOffsetFactor = 1;
+  glassMat.polygonOffsetUnits = 1;
+  const mirrorPlaneMat = makeMat('Mat_MirrorPlane', 0xe2e8f0, false, { roughness: 0.04, metalness: 0.96 });
+  const trimMat = makeMat('Mat_TrimDark', 0x18181b, false, { roughness: 0.65 });
 
   const registerPart = (
     name: string,
@@ -996,80 +1051,72 @@ export function buildProceduralVehicle(
     massBuckets.push({ item: { massKg, center: [center[0], center[1], center[2]], articulated }, node: obj });
   };
 
+  const buildHullPanelMesh = (
+    meshName: string,
+    panelId: HullPanelId,
+    material: THREE.Material,
+    pivot: readonly [number, number, number] = [0, 0, 0],
+    thickness = wallT,
+  ): THREE.Mesh | null => {
+    const solid = buildPanelSolid(indexedHull, panelId, thickness);
+    if (!solid) return null;
+    const geo = panelSolidToGeometry(solid, hullLod);
+    if (pivot[0] !== 0 || pivot[1] !== 0 || pivot[2] !== 0) {
+      geo.translate(-pivot[0], -pivot[1], -pivot[2]);
+    }
+    geo.computeBoundingBox();
+    geo.computeBoundingSphere();
+    const mesh = new THREE.Mesh(geo, material);
+    mesh.name = meshName;
+    mesh.castShadow = !HULL_GLASS_IDS.has(panelId);
+    mesh.receiveShadow = true;
+    return mesh;
+  };
+
+  const glassT = VEHICLE_GAUGE.glassThicknessM;
+  const glassChannelInset = Math.max(0.002, (wallT - glassT) * 0.5);
+
+  const buildInsetHullGlassMesh = (
+    meshName: string,
+    panelId: HullPanelId,
+    pivot: readonly [number, number, number] = [0, 0, 0],
+  ): THREE.Mesh | null => {
+    const solid = buildPanelSolid(indexedHull, panelId, glassT);
+    const bounds = computeHullPanelBounds(indexedHull, panelId);
+    if (!solid || !bounds) return null;
+    const geo = panelSolidToGeometry(solid, hullLod);
+    const n = bounds.outerAvgNormal;
+    geo.translate(
+      -n[0] * glassChannelInset - pivot[0],
+      -n[1] * glassChannelInset - pivot[1],
+      -n[2] * glassChannelInset - pivot[2],
+    );
+    geo.computeBoundingBox();
+    geo.computeBoundingSphere();
+    const mesh = new THREE.Mesh(geo, glassMat);
+    mesh.name = meshName;
+    mesh.castShadow = false;
+    mesh.receiveShadow = true;
+    return mesh;
+  };
+
   // ============================================================================
-  // 1. UNIFIED 6 CM CHASSIS + CONCENTRIC C12 WHEEL WELLS + INNER STRUCTURAL WALLS
+  // 1. UNIFIED 6 CM CHASSIS + CONNECTED INDEXED WHEELHOUSE APRON
   // ============================================================================
   const chassisMat = mat('chassis');
   const floorT = 0.06;
-  const allArches = [frontArch, ...rearArches];
-
   const underbody = new THREE.Group();
   underbody.name = 'chassis';
   underbody.add(buildUnifiedChassisShell(g, zRear, zFront, floorT, chassisMat));
-  // Teal inner structural apron walls rising from the 6 cm floorplate / wheel wells
-  // straight up to the underside of the 6 cm front & rear body rails.
-  const frontApronFacesL = buildSideSkinShapeFacesWithArches(
-    zCowl,
-    zFront - wallT,
-    () => floorY + floorT,
-    (z) => yBeltAtFrontClip(z) - wallT,
-    (z) => xSeamAt(z),
-    allArches,
-    zRear,
-    zFront,
-  );
-  if (frontApronFacesL.length > 0) {
-    underbody.add(
-      buildQuadShellMesh('chassis_apron_fl', frontApronFacesL, wallT, chassisMat, 'chassis'),
-      buildQuadShellMesh('chassis_apron_fr', mirrorFacesX(frontApronFacesL), wallT, chassisMat, 'chassis'),
-    );
-  }
-  if (!isPickupArchetype(spec.id) && zCabBack > zRear + wallT + 1e-4) {
-    const rearApronFacesL = buildSideSkinShapeFacesWithArches(
-      zRear + wallT,
-      zCabBack,
-      () => floorY + floorT,
-      (z) => yBeltAtRearClip(z) - wallT,
-      (z) => xSeamAt(z),
-      allArches,
-      zRear,
-      zFront,
-      [],
-      Math.max(zRear + wallT, zRearTop),
-    );
-    if (rearApronFacesL.length > 0) {
-      const xLipOuter = Math.max(xSeamRear + 0.002, xOutAt(zRear, ySill) - wallT);
-      const yRearLipBot = floorY + floorT;
-      const rearLipCapL: ShellFace[] =
-        ySill > yRearLipBot + 1e-4 && xLipOuter > xSeamRear + 1e-4
-          ? [
-              [
-                [xLipOuter, yRearLipBot, zRear],
-                [xSeamRear, yRearLipBot, zRear],
-                [xSeamRear, ySill, zRear],
-                [xLipOuter, ySill, zRear],
-              ],
-            ]
-          : [];
-      underbody.add(
-        buildQuadShellMesh('chassis_apron_rl', rearApronFacesL, wallT, chassisMat, 'chassis'),
-        buildQuadShellMesh('chassis_apron_rr', mirrorFacesX(rearApronFacesL), wallT, chassisMat, 'chassis'),
-        ...(rearLipCapL.length > 0
-          ? [
-              buildQuadShellMesh('chassis_lip_rl', rearLipCapL, wallT, chassisMat, 'chassis'),
-              buildQuadShellMesh('chassis_lip_rr', mirrorFacesX(rearLipCapL), wallT, chassisMat, 'chassis'),
-            ]
-          : []),
-      );
-    }
-  }
+  const apronMesh = buildHullPanelMesh('chassis_apron', 'apron', chassisMat, [0, 0, 0], wallT);
+  if (apronMesh) underbody.add(apronMesh);
   chassisGroup.add(underbody);
   registerPart('chassis', underbody, spec.baseMassKg * 0.34, [0, floorY + floorT * 0.5, 0]);
 
   const floorInnerTopY = floorY + floorT + 0.022;
 
   // ============================================================================
-  // 2. CHAMFERED APPROACH BUMPER + `THREE.Shape` SLOTTED GRILLE BEZEL + HEADLIGHTS
+  // 2. CHAMFERED APPROACH BUMPER + SLOTTED GRILLE BEZEL + HEADLIGHTS
   // ============================================================================
   const tireTangentY = (deg: number, az: number, z: number): number => {
     const rad = THREE.MathUtils.degToRad(deg);
@@ -1113,8 +1160,8 @@ export function buildProceduralVehicle(
         halfWBot: xFrontBumpBot - 0.04,
         halfWTop: xBumpTop - 0.03,
       },
-      mat('bumper_front')
-    )
+      mat('bumper_front'),
+    ),
   );
   for (const s of [-1, 1] as const) {
     bumperGroup.add(
@@ -1154,7 +1201,7 @@ export function buildProceduralVehicle(
   const grilleBotY = yBumpTop;
   const grilleH = Math.max(0.08, fasciaTopY - grilleBotY);
   const grilleMidY = (grilleBotY + fasciaTopY) * 0.5;
-  const fasciaHalfW = Math.max(0.24, pickup?.layout.xSeam ?? xSeamFront);
+  const fasciaHalfW = Math.max(0.24, Math.min(planes.xSeam, xSeamFront));
   const grilleHalfW = fasciaHalfW * 0.62;
   const hlSpanW = fasciaHalfW - grilleHalfW;
   const hlCenterX = grilleHalfW + hlSpanW * 0.5;
@@ -1179,19 +1226,19 @@ export function buildProceduralVehicle(
       [grilleHalfW, fasciaTopY],
       [-grilleHalfW, fasciaTopY],
     ],
-    grilleHoles
+    grilleHoles,
   );
   const grilleGroup = new THREE.Group();
   grilleGroup.name = 'grille';
   grilleGroup.add(
     buildExtrudedShapeMesh('grille_bezel', grilleShape, makePlaneBasis3D([0, 0, zFront], [1, 0, 0], [0, 1, 0]), fasciaDepth, mat('grille')),
-    boxMesh('grille_radiator_screen', [slotHalfW * 2.02, Math.max(0.04, grilleH - gRim * 1.6), lensT], [0, grilleMidY, zFront - fasciaDepth - lensT * 0.5 - 0.002], trimMat)
+    boxMesh('grille_radiator_screen', [slotHalfW * 2.02, Math.max(0.04, grilleH - gRim * 1.6), lensT], [0, grilleMidY, zFront - fasciaDepth - lensT * 0.5 - 0.002], trimMat),
   );
   chassisGroup.add(grilleGroup);
   registerPart('grille', grilleGroup, 6, [0, grilleMidY, zFront]);
 
-  const hlMat = makeMat('Mat_Headlight', 0xfefce8, flat, { emissive: 0xfef08a, roughness: 0.2 });
-  const amberMat = makeMat('Mat_AmberSignal', 0xf59e0b, flat, { emissive: 0xd97706, roughness: 0.25 });
+  const hlMat = makeMat('Mat_Headlight', 0xfefce8, false, { emissive: 0xfef08a, roughness: 0.2 });
+  const amberMat = makeMat('Mat_AmberSignal', 0xf59e0b, false, { emissive: 0xd97706, roughness: 0.25 });
   for (const s of [-1, 1] as const) {
     const side = s > 0 ? 'fl' : 'fr';
     const hx = s * hlCenterX;
@@ -1199,20 +1246,8 @@ export function buildProceduralVehicle(
     pod.name = `headlight_${side}`;
     const bezel = buildLoftedCenterSolid(
       `hl_bezel_${side}`,
-      {
-        z: zFront - fasciaDepth,
-        yBot: grilleBotY,
-        yTop: fasciaTopY,
-        halfWBot: hlSpanW * 0.5,
-        halfWTop: hlSpanW * 0.48,
-      },
-      {
-        z: zFront,
-        yBot: grilleBotY + 0.004,
-        yTop: fasciaTopY - 0.004,
-        halfWBot: hlSpanW * 0.5,
-        halfWTop: hlSpanW * 0.5,
-      },
+      { z: zFront - fasciaDepth, yBot: grilleBotY, yTop: fasciaTopY, halfWBot: hlSpanW * 0.5, halfWTop: hlSpanW * 0.48 },
+      { z: zFront, yBot: grilleBotY + 0.004, yTop: fasciaTopY - 0.004, halfWBot: hlSpanW * 0.5, halfWTop: hlSpanW * 0.5 },
       trimMat,
     );
     bezel.position.x = hx;
@@ -1220,157 +1255,15 @@ export function buildProceduralVehicle(
       bezel,
       buildFilletedPlateMesh(`hl_beam_${side}`, [hlSpanW * 0.8, grilleH * 0.38, lensT], [hx, grilleMidY + grilleH * 0.18, zFront + lensT * 0.5 + 0.002], hlMat, 0.25),
       buildFilletedPlateMesh(`hl_amber_${side}`, [hlSpanW * 0.8, grilleH * 0.22, lensT], [hx, grilleMidY - grilleH * 0.22, zFront + lensT * 0.5 + 0.002], amberMat, 0.25),
-      makeEmpty(`Socket_Headlight_${side.toUpperCase()}`, [hx, grilleMidY, zFront + lensT])
+      makeEmpty(`Socket_Headlight_${side.toUpperCase()}`, [hx, grilleMidY, zFront + lensT]),
     );
     chassisGroup.add(pod);
     registerPart(`headlight_${side}`, pod, 2.5, [hx, grilleMidY, zFront]);
   }
 
   // ============================================================================
-  // 3. SHARED-CORNER HOOD + `THREE.Shape` FRONT FENDERS + ROCKER SILLS + FLARES
+  // 3. UNIFIED INDEXED-HULL BODY PANELS (ZERO EARCUT OUTER-SKIN STRIPES)
   // ============================================================================
-  const allOuterBodyFaces: ShellFace[] = [];
-  const pendingShells: Array<{
-    mesh: THREE.Mesh;
-    facesWorld: readonly ShellFace[];
-    thickness: number;
-    pivot: Vec3;
-  }> = [];
-  const addSharedShell = (
-    parent: THREE.Object3D,
-    name: string,
-    facesWorld: readonly ShellFace[],
-    thickness: number,
-    shellMat: THREE.Material,
-    pivot: Vec3 = [0, 0, 0],
-  ): THREE.Mesh => {
-    allOuterBodyFaces.push(...facesWorld);
-    const mesh = new THREE.Mesh(new THREE.BufferGeometry(), shellMat);
-    mesh.name = name;
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-    parent.add(mesh);
-    pendingShells.push({ mesh, facesWorld, thickness, pivot });
-    return mesh;
-  };
-  const addMirroredShellPair = (
-    parent: THREE.Object3D,
-    leftName: string,
-    rightName: string,
-    facesL: readonly ShellFace[],
-    thickness: number,
-    shellMat: THREE.Material,
-    reg?: { massKg: number; centerL: [number, number, number] },
-  ): void => {
-    const leftMesh = addSharedShell(parent, leftName, facesL, thickness, shellMat, [0, 0, 0]);
-    const rightMesh = addSharedShell(parent, rightName, mirrorFacesX(facesL), thickness, shellMat, [0, 0, 0]);
-    if (reg) {
-      registerPart(leftName, leftMesh, reg.massKg, reg.centerL);
-      registerPart(rightName, rightMesh, reg.massKg, [-reg.centerL[0], reg.centerL[1], reg.centerL[2]]);
-    }
-  };
-  const flushSharedShells = () => {
-    const sharedOffsets = pickup?.sharedOffsets ?? buildSharedShellOffsetMap(allOuterBodyFaces);
-    for (const s of pendingShells) {
-      const localFaces =
-        s.pivot[0] === 0 && s.pivot[1] === 0 && s.pivot[2] === 0
-          ? s.facesWorld
-          : translateFaces(s.facesWorld, s.pivot);
-      s.mesh.geometry.dispose();
-      s.mesh.geometry = buildQuadShellGeometry(localFaces, s.thickness, sharedOffsets, s.pivot);
-    }
-    if (indexedHull) applyIndexedHull(indexedHull);
-  };
-  /** Replace legacy pickup shell geometry with indexed-hull panel solids (same nodes, pivots, joints). */
-  const INDEXED_PANEL_FOR_MESH: Record<string, HullPanelId | null> = {
-    hood_shell: 'hood', fender_fl_shell: 'fender_fl', fender_fr_shell: 'fender_fr',
-    truckbed_side_l: 'bed', truckbed_side_r: null,
-    lime_corner_l: 'tail_corner_l', lime_corner_r: 'tail_corner_r', tailgate_panel: 'tailgate',
-  };
-  const applyIndexedHull = (hull: IndexedHull) => {
-    // Door + cab + roof stay on the canonical master assembly so their shared
-    // outer corners and mitered inner offsets are generated by the same system.
-    const used = new Set<HullPanelId>(['cab', 'door_fl', 'door_fr', 'door_rl', 'door_rr']);
-    for (const s of pendingShells) {
-      if (!(s.mesh.name in INDEXED_PANEL_FOR_MESH)) continue;
-      const id = INDEXED_PANEL_FOR_MESH[s.mesh.name];
-      const solid = id ? buildPanelSolid(hull, id, s.thickness) : null;
-      s.mesh.geometry.dispose();
-      if (!solid || !id) {
-        const empty = new THREE.BufferGeometry();
-        empty.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
-        s.mesh.geometry = empty;
-        continue;
-      }
-      used.add(id);
-      const geo = panelSolidToGeometry(solid);
-      geo.translate(-s.pivot[0], -s.pivot[1], -s.pivot[2]);
-      s.mesh.geometry = geo;
-    }
-    // Legacy flat glass quads don't fit the crowned skin: keep each glass node (registered parts,
-    // door parenting) but replace its geometry with the indexed hull's glass opening.
-    const GLASS_NODE: Record<string, HullPanelId | null> = {
-      windshield_glass: 'windshield', rear_cab_glass: 'backlight',
-      cab_quarter_glass_l: 'glass_quarter_l', cab_quarter_glass_r: 'glass_quarter_r',
-    };
-    for (const [n, id] of Object.entries(GLASS_NODE)) {
-      const o = chassisGroup.getObjectByName(n);
-      if (!(o instanceof THREE.Mesh)) continue;
-      const solid = id ? buildPanelSolid(hull, id, VEHICLE_GAUGE.glassThicknessM) : null;
-      o.geometry.dispose();
-      if (solid) {
-        o.geometry = panelSolidToGeometry(solid);
-        // Glass sits inside its channel, not coplanar with the painted frame.
-        const surface = hull.triangles.find((_, i) => hull.faceTags[i] === id);
-        const normal = surface ? computeUnitFaceNormal(surface.map((v) => hull.positions[v])) : null;
-        if (normal) {
-          const channelInset = Math.max(0.002, (wallT - VEHICLE_GAUGE.glassThicknessM) * 0.5);
-          o.geometry.translate(-normal[0] * channelInset, -normal[1] * channelInset, -normal[2] * channelInset);
-        }
-      } else {
-        const empty = new THREE.BufferGeometry();
-        empty.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
-        o.geometry = empty;
-      }
-      // Door glass lives in the door's pivot frame, including any nested window carrier.
-      const parent = o.parent;
-      if (solid && parent && parent !== chassisGroup) {
-        const pivot = new THREE.Vector3();
-        for (let ancestor: THREE.Object3D | null = parent; ancestor && ancestor !== chassisGroup; ancestor = ancestor.parent) {
-          pivot.add(ancestor.position);
-        }
-        o.geometry.translate(-pivot.x, -pivot.y, -pivot.z);
-      }
-      if (id) used.add(id);
-    }
-    for (const id of HULL_GLASS_IDS) used.add(id);
-    // Remove legacy disconnected aprons when indexedHull provides the connected apron.
-    for (const legacyName of ['chassis_apron_fl', 'chassis_apron_fr', 'chassis_apron_rl', 'chassis_apron_rr']) {
-      const legacy = chassisGroup.getObjectByName(legacyName);
-      if (legacy instanceof THREE.Mesh) {
-        legacy.geometry.dispose();
-        const empty = new THREE.BufferGeometry();
-        empty.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
-        legacy.geometry = empty;
-      }
-    }
-    // Panels with no legacy node (nose, apron, tailgate if absent) get their own static mesh.
-    for (const id of new Set(hull.faceTags)) {
-      if (used.has(id) || partsByName.has(id)) continue;
-      const solid = buildPanelSolid(hull, id, wallT);
-      if (!solid) continue;
-      const isGlass = id.startsWith('glass_');
-      const ws = isGlass ? chassisGroup.getObjectByName('windshield_glass') : null;
-      const m = ws instanceof THREE.Mesh ? ws.material : mat('hood');
-      const mesh = new THREE.Mesh(panelSolidToGeometry(solid), m);
-      mesh.name = `indexed_${id}`;
-      if (id === 'nose') mesh.position.z = -wallT;
-      mesh.castShadow = !isGlass;
-      mesh.receiveShadow = true;
-      chassisGroup.add(mesh);
-    }
-  };
-
   const sharedFirewallSlope = THREE.MathUtils.degToRad(
     THREE.MathUtils.clamp(spec.hoodSlopeDeg, STATION_GAUGE.hoodSlopeDegRange[0], STATION_GAUGE.hoodSlopeDegRange[1]),
   );
@@ -1386,41 +1279,13 @@ export function buildProceduralVehicle(
     yRearBumpTop - 2 * U,
   );
   const isPickup = isPickupArchetype(spec.id);
-  const glassT = VEHICLE_GAUGE.glassThicknessM;
-  const glassChannelInset = Math.max(0.002, (wallT - glassT) * 0.5);
-  const maxVerticalGlassX = Math.min(xSill - wallT - glassT, xRoofOut - glassChannelInset);
-  const offsetFaceInward = (face: ShellFace, insetM: number): ShellFace => {
-    const n = computeUnitFaceNormal(face);
-    if (!n) return face;
-    return face.map((p) => [p[0] - n[0] * insetM, p[1] - n[1] * insetM, p[2] - n[2] * insetM] as Vec3) as unknown as ShellFace;
-  };
+  const isMinivan = spec.id === 'minivan';
+  const isSuv = spec.id === 'suv-4door';
+  const hasLiftgate = isMinivan || isSuv;
+  const hasRearRevoluteDoors = Boolean(hullSpec.rearDoors) && !isMinivan;
 
-  const attachBreakawayFender = (s: 1 | -1, faces: readonly ShellFace[], fenderMat: THREE.Material): void => {
-    const name = s > 0 ? 'fender_fl' : 'fender_fr';
-    const piv: Vec3 = [s * xOut, (beltY + ySill) * 0.5, (zCowl + zFront) * 0.5];
-    const fenderMassKg = r3(spec.baseMassKg * 0.045);
-    chassisGroup.add(makeEmpty(`Socket_Fender_${s > 0 ? 'FL' : 'FR'}`, piv));
-    const fenderGroup = new THREE.Group();
-    fenderGroup.name = name;
-    fenderGroup.position.set(piv[0], piv[1], piv[2]);
-    addSharedShell(fenderGroup, `${name}_shell`, faces, wallT, fenderMat, piv);
-    chassisGroup.add(fenderGroup);
-    registerPart(name, fenderGroup, fenderMassKg, piv, true);
-    joints.push({
-      nodeName: name,
-      connectedNodeName: 'Chassis',
-      role: 'fender',
-      kind: 'fixed',
-      axis: [0, 1, 0],
-      limits: [0, 0],
-      stiffness: 0,
-      damping: 0,
-      massKg: fenderMassKg,
-      breakawayImpulseNs: 1850,
-    });
-  };
-
-  const attachUnderhoodEngineAndRadiator = (): void => {
+  // Underhood engine + radiator
+  {
     const bayFloorY = floorY + floorT + 0.02;
     const hoodClearY = Math.max(bayFloorY + 0.16, Math.min(beltY, yNoseBelt) - wallT * 2);
     const radZ = zFront - fasciaDepth - 0.065;
@@ -1433,7 +1298,7 @@ export function buildProceduralVehicle(
     radGroup.name = 'radiator';
     radGroup.position.set(radPos[0], radPos[1], radPos[2]);
     radGroup.add(
-      boxMesh('radiator_core', [radW, radH, 0.04], [0, 0, 0], mat('gearbox')),
+      boxMesh('radiator_core', [radW, Math.max(0.04, radH - 0.028), 0.04], [0, -0.014, 0], mat('gearbox')),
       boxMesh('radiator_tank_top', [radW * 1.02, 0.028, 0.052], [0, radH * 0.5 - 0.014, 0], trimMat),
       boxMesh('radiator_shroud', [radW * 0.72, radH * 0.78, 0.025], [0, 0, -0.032], trimMat),
     );
@@ -1484,78 +1349,7 @@ export function buildProceduralVehicle(
       massKg: engMassKg,
       breakawayImpulseNs: 2600,
     });
-  };
-
-  /**
-   * Projects a left-side door glass quad onto a strictly vertical (`0°` rake) inboard plane
-   * inside the lower door cavity, splitting any sloped A-pillar or C-pillar corner triangle
-   * into a fixed quarterlight and a rectangular roll-down pane.
-   */
-  const partitionDoorGlassVertical = (face: ShellFace): { fixed: ShellFace | null; moving: ShellFace; verticalX: number } => {
-    if (face.length !== 4) throw new Error('partitionDoorGlassVertical: expected quad glass opening');
-    const verticalX = Math.min(...face.map((point) => point[0]), maxVerticalGlassX);
-    const verticalFace = face.map((point) => [verticalX, point[1], point[2]] as Vec3) as unknown as ShellFace;
-    const [rearBottom, rearTop, frontTop, frontBottom] = verticalFace as [Vec3, Vec3, Vec3, Vec3];
-    if (frontBottom[2] - frontTop[2] > 0.02) {
-      const zSeam = frontTop[2];
-      const span = rearBottom[2] - frontBottom[2];
-      if (Math.abs(span) > 1e-6) {
-        const t = THREE.MathUtils.clamp((zSeam - frontBottom[2]) / span, 0, 1);
-        const seamBottom: Vec3 = [
-          verticalX,
-          THREE.MathUtils.lerp(frontBottom[1], rearBottom[1], t),
-          zSeam,
-        ];
-        return {
-          fixed: [frontTop, frontBottom, seamBottom],
-          moving: [rearBottom, rearTop, frontTop, seamBottom],
-          verticalX,
-        };
-      }
-    }
-    if (rearTop[2] - rearBottom[2] > 0.02) {
-      const zSeam = rearTop[2];
-      const span = frontBottom[2] - rearBottom[2];
-      if (Math.abs(span) > 1e-6) {
-        const t = THREE.MathUtils.clamp((zSeam - rearBottom[2]) / span, 0, 1);
-        const seamBottom: Vec3 = [
-          verticalX,
-          THREE.MathUtils.lerp(rearBottom[1], frontBottom[1], t),
-          zSeam,
-        ];
-        return {
-          fixed: [rearTop, rearBottom, seamBottom],
-          moving: [seamBottom, rearTop, frontTop, frontBottom],
-          verticalX,
-        };
-      }
-    }
-    return { fixed: null, moving: verticalFace, verticalX };
-  };
-
-  const attachInnerWindowPocket = (
-    doorGroup: THREE.Group,
-    s: 1 | -1,
-    side: string,
-    verticalX: number,
-    zRearEdge: number,
-    zFrontEdge: number,
-    piv: Vec3,
-  ): void => {
-    const pocketSpanZ = Math.max(0.12, zFrontEdge - zRearEdge - 0.02);
-    const innerSkinX = xOut - wallT;
-    const pocketW = Math.max(0.02, innerSkinX - (verticalX - glassT));
-    const pocketMidX = s * ((innerSkinX + (verticalX - glassT)) * 0.5);
-    const pocketMidZ = (zFrontEdge + zRearEdge) * 0.5;
-    doorGroup.add(
-      boxMesh(
-        `door_window_pocket_${side}`,
-        [pocketW, wallT * 0.65, pocketSpanZ],
-        [pocketMidX - piv[0], beltY - wallT * 0.45 - piv[1], pocketMidZ - piv[2]],
-        trimMat,
-      ),
-    );
-  };
+  }
 
   const attachRollDownWindow = (
     doorGroup: THREE.Group,
@@ -1593,929 +1387,458 @@ export function buildProceduralVehicle(
     });
   };
 
-  attachUnderhoodEngineAndRadiator();
+  const makeDoorVerticalGlass = (
+    meshName: string,
+    glassId: HullPanelId,
+    doorId: HullPanelId,
+    s: 1 | -1,
+    pivot: Vec3,
+  ): THREE.Mesh | null => {
+    const gBounds = computeHullPanelBounds(indexedHull, glassId);
+    const dBounds = computeHullPanelBounds(indexedHull, doorId);
+    if (!gBounds || !dBounds) return null;
+    // Place the 0°-vertical roll-down pane cleanly inside the door's upper/lower frame X bounds.
+    const margin = glassT * 0.55;
+    const rawX = s > 0 ? gBounds.minX - glassChannelInset * 0.5 : gBounds.maxX + glassChannelInset * 0.5;
+    const clampedX = THREE.MathUtils.clamp(
+      rawX,
+      dBounds.minX + margin,
+      dBounds.maxX - margin,
+    );
+    const geo = buildVerticalGlassPrismFromHull(indexedHull, glassId, clampedX, glassT, pivot, s);
+    if (!geo) return null;
+    const mesh = new THREE.Mesh(geo, glassMat);
+    mesh.name = meshName;
+    mesh.castShadow = false;
+    mesh.receiveShadow = true;
+    return mesh;
+  };
 
-  if (pickup) {
-    const model = pickup;
-    const p = model.panels;
-
-    const hoodPivotPos = model.hinges.hood;
+  // Hood (hinged at cowl)
+  {
+    const hoodPivotPos: Vec3 = [0, beltY, planes.zCowl];
     const hoodPivot = new THREE.Group();
     hoodPivot.name = 'hood';
-    hoodPivot.position.set(...hoodPivotPos);
-    addSharedShell(hoodPivot, 'hood_shell', p.hood, wallT, mat('hood'), hoodPivotPos);
+    hoodPivot.position.set(hoodPivotPos[0], hoodPivotPos[1], hoodPivotPos[2]);
+    const hoodMesh = buildHullPanelMesh('hood_shell', 'hood', mat('hood'), hoodPivotPos);
+    if (hoodMesh) hoodPivot.add(hoodMesh);
     chassisGroup.add(hoodPivot);
-    registerPart('hood', hoodPivot, 22, [0, (beltY + yNoseBelt) * 0.5, (zCowl + zFront) * 0.5], true);
+    registerPart('hood', hoodPivot, 22, [0, (beltY + yNoseBelt) * 0.5, (planes.zCowl + planes.zFront) * 0.5], true);
     joints.push({
-      nodeName: 'hood', connectedNodeName: 'Chassis', role: 'hood',
-      kind: 'revolute', axis: [1, 0, 0], limits: [-1.05, 0],
-      stiffness: 300, damping: 24, massKg: 22, breakawayImpulseNs: 2800,
+      nodeName: 'hood',
+      connectedNodeName: 'Chassis',
+      role: 'hood',
+      kind: 'revolute',
+      axis: [1, 0, 0],
+      limits: [-1.05, 0],
+      stiffness: 300,
+      damping: 24,
+      massKg: 22,
+      breakawayImpulseNs: 2800,
     });
+  }
 
-    for (const s of [1, -1] as const) {
-      attachBreakawayFender(s, s > 0 ? p.fender_fl : p.fender_fr, mat('fender'));
-    }
-
-    const cabGroup = new THREE.Group();
-    cabGroup.name = 'cab_roof';
-    addSharedShell(cabGroup, 'cab_shell', p.cab, wallT, mat('cab_roof'));
-    chassisGroup.add(cabGroup);
-    registerPart('cab_roof', cabGroup, r3(spec.baseMassKg * 0.09 + 4), [0, (beltY + roofY) * 0.5, (zRoofFront + zRoofRear) * 0.5]);
-
-    const firewall = addSharedShell(chassisGroup, 'cab_frontwall', p.cab_frontwall, wallT, mat('cab_back'));
-    registerPart('cab_frontwall', firewall, r3(spec.baseMassKg * 0.18), [0, (ySill + beltY) * 0.5, zCowl - wallT * 0.5]);
-    const backwall = addSharedShell(chassisGroup, 'cab_backwall', p.cab_backwall, wallT, mat('cab_back'));
-    registerPart('cab_backwall', backwall, r3(spec.baseMassKg * 0.055), [0, (ySill + beltY) * 0.5, zCabBack + wallT * 0.5]);
-
-    const wsMesh = buildQuadShellMesh(
-      'windshield_glass', [offsetFaceInward(model.masterHull.glass.windshield, glassChannelInset)], glassT, glassMat, 'glass',
-    );
-    chassisGroup.add(wsMesh);
-    registerPart('windshield_glass', wsMesh, 11, [0, (beltY + roofY) * 0.5, (zCowl + zRoofFront) * 0.5]);
-    const rearGlassMesh = buildQuadShellMesh(
-      'rear_cab_glass', [offsetFaceInward(model.masterHull.glass.rear, glassChannelInset)], glassT, glassMat, 'glass',
-    );
-    chassisGroup.add(rearGlassMesh);
-    registerPart('rear_cab_glass', rearGlassMesh, 8, [0, (beltY + roofY) * 0.5, (zCabBack + zRoofRear) * 0.5]);
-
-    if (model.layout.moonroof) {
-      const mr = model.layout.moonroof;
-      const moonroof = new THREE.Group();
-      moonroof.name = 'moonroof';
-      moonroof.position.set(0, mr.y - wallT * 0.35, mr.centerZ);
-      moonroof.add(boxMesh('moonroof_glass', [mr.halfW * 1.98, 0.014, mr.halfLen * 1.96], [0, 0, 0], glassMat));
-      chassisGroup.add(moonroof);
-      registerPart('moonroof', moonroof, 9, [0, mr.y, mr.centerZ], true);
-      joints.push({
-        nodeName: 'moonroof', connectedNodeName: 'Chassis', role: 'moonroof', kind: 'prismatic',
-        axis: [0, 0, -1], limits: [0, r3(mr.halfLen * 1.7)], stiffness: 40, damping: 8,
-        massKg: 9, breakawayImpulseNs: 1800,
-      });
-    }
-
-    for (const s of [1, -1] as const) {
-      const side = s > 0 ? 'fl' : 'fr';
-      const piv = s > 0 ? model.hinges.door_fl : model.hinges.door_fr;
-      const faces = s > 0 ? p.door_fl : p.door_fr;
-      const doorGroup = new THREE.Group();
-      doorGroup.name = `door_${side}`;
-      doorGroup.position.set(...piv);
-      addSharedShell(doorGroup, `door_panel_${side}`, faces, wallT, mat('door_front'), piv);
-      const glassParts = partitionDoorGlassVertical(offsetFaceInward(model.masterHull.glass.door_fl, glassChannelInset));
-      if (glassParts.fixed) {
-        const fixedGlassWorld = s > 0 ? glassParts.fixed : mirrorFacesX([glassParts.fixed])[0];
-        const fixedGlassLocal = translateFaces([fixedGlassWorld], piv);
-        const fixedGlass = buildQuadShellMesh(`door_quarter_glass_${side}`, fixedGlassLocal, glassT, glassMat, 'glass');
-        doorGroup.add(fixedGlass);
-        registerPart(`door_quarter_glass_${side}`, fixedGlass, 1, [s * xOut, (beltY + roofY) * 0.5, (zCowl + model.layout.zDoorRear) * 0.5]);
-      }
-      const movingGlassWorld = s > 0 ? glassParts.moving : mirrorFacesX([glassParts.moving])[0];
-      const glassLocal = translateFaces([movingGlassWorld], piv);
-      const glassMesh = buildQuadShellMesh(`door_glass_${side}`, glassLocal, glassT, glassMat, 'glass');
-      attachInnerWindowPocket(doorGroup, s, side, glassParts.verticalX, model.layout.zDoorRear, zCowl, piv);
-      const handle = boxMesh(
-        `door_handle_${side}`, [0.022, 0.044, 0.12],
-        [s * 0.018, beltY - 0.02 - piv[1], model.layout.zDoorRear + 0.08 - piv[2]], trimMat,
-      );
-      handle.add(makeEmpty(`IK_DoorHandle_${side.toUpperCase()}`, [s > 0 ? 0.052 : -0.052, 0, 0]));
-      doorGroup.add(handle);
-      chassisGroup.add(doorGroup);
-      registerPart(`door_${side}`, doorGroup, 21.2, [s * xOut, (ySill + roofY) * 0.5, (zCowl + model.layout.zDoorRear) * 0.5], true);
-      joints.push({
-        nodeName: `door_${side}`, connectedNodeName: 'Chassis', role: s > 0 ? 'door_fl' : 'door_fr',
-        kind: 'revolute', axis: [0, 1, 0], limits: s > 0 ? [-1.18, 0] : [0, 1.18],
-        stiffness: 65, damping: 14, massKg: 21.2, breakawayImpulseNs: 2400,
-      });
-      attachRollDownWindow(
-        doorGroup,
-        side,
-        glassMesh,
-        [s * xOut, (beltY + roofY) * 0.5, (zCowl + model.layout.zDoorRear) * 0.5],
-        2,
-      );
-
-      const mw = loadout.mirrorStyle === 'tow' ? 0.22 : loadout.mirrorStyle === 'aero' ? 0.14 : 0.17;
-      const mh = loadout.mirrorStyle === 'tow' ? 0.18 : 0.11;
-      const mirrorDepth = 0.085;
-      const mg = new THREE.Group();
-      mg.name = `mirror_${side}`;
-      mg.position.set(piv[0], beltY, zRoofFront);
-      const housing = buildLoftedCenterSolid(
-        `mirror_housing_${side}`,
-        { z: -mirrorDepth, yBot: 0.006, yTop: mh - 0.006, halfWBot: mw * 0.44, halfWTop: mw * 0.48 },
-        { z: 0, yBot: mh * 0.18, yTop: mh * 0.84, halfWBot: mw * 0.36, halfWTop: mw * 0.32 },
-        mat('door_front'),
-      );
-      housing.position.x = s * (mw * 0.5 + 0.03);
-      const stalk = buildFilletedPlateMesh(
-        `mirror_stalk_${side}`, [0.06, mh * 0.32, mirrorDepth * 0.55],
-        [s * 0.015, mh * 0.36, -mirrorDepth * 0.45], trimMat, 0.2,
-      );
-      mg.add(
-        stalk,
-        housing,
-        buildFilletedPlateMesh(
-          `mirror_plane_${side}`, [mw * 0.82, mh * 0.76, 0.008],
-          [s * (mw * 0.5 + 0.03), mh * 0.5, -mirrorDepth - 0.002], mirrorPlaneMat, 0.22,
-        ),
-      );
-      chassisGroup.add(mg);
-      registerPart(`mirror_${side}`, mg, 1.8, [piv[0] + s * mw * 0.5, beltY + mh * 0.5, zRoofFront - mirrorDepth * 0.5], true);
-      joints.push({
-        nodeName: `mirror_${side}`, connectedNodeName: 'Chassis', role: 'mirror', kind: 'fixed',
-        axis: [0, 1, 0], limits: [0, 0], stiffness: 0, damping: 0, massKg: 1.8, breakawayImpulseNs: 180,
-      });
-    }
-
-    if (model.layout.moonroof === undefined && (model.masterHull.glass.quarter_l || model.masterHull.glass.quarter_r)) {
-      for (const [gname, gface] of [['cab_quarter_glass_l', model.masterHull.glass.quarter_l], ['cab_quarter_glass_r', model.masterHull.glass.quarter_r]] as const) {
-        if (!gface) continue;
-        const qMesh = buildQuadShellMesh(gname, [offsetFaceInward(gface, glassChannelInset)], glassT, glassMat, 'glass');
-        chassisGroup.add(qMesh);
-        registerPart(gname, qMesh, 3, [gname.endsWith('_l') ? xOut : -xOut, (beltY + roofY) * 0.5, (model.layout.zDoorRear + zCabBack) * 0.5]);
-      }
-    }
-
-    if (model.hinges.door_rl && model.hinges.door_rr && model.layout.zRearDoorRear !== undefined) {
-      for (const s of [1, -1] as const) {
-        const side = s > 0 ? 'rl' : 'rr';
-        const piv = s > 0 ? model.hinges.door_rl : model.hinges.door_rr;
-        const faces = s > 0 ? p.door_rl : p.door_rr;
-        const doorGroup = new THREE.Group();
-        doorGroup.name = `door_${side}`;
-        doorGroup.position.set(...piv);
-        addSharedShell(doorGroup, `door_panel_${side}`, faces, wallT, mat('door_rear'), piv);
-        const glassSrcL = model.masterHull.glass.door_rl;
-        let glassMesh: THREE.Mesh | null = null;
-        if (glassSrcL) {
-          const glassParts = partitionDoorGlassVertical(offsetFaceInward(glassSrcL, glassChannelInset));
-          if (glassParts.fixed) {
-            const fixedWorld = s > 0 ? glassParts.fixed : mirrorFacesX([glassParts.fixed])[0];
-            const fixedMesh = buildQuadShellMesh(`door_quarter_glass_${side}`, translateFaces([fixedWorld], piv), glassT, glassMat, 'glass');
-            doorGroup.add(fixedMesh);
-            registerPart(`door_quarter_glass_${side}`, fixedMesh, 1, [s * xOut, (beltY + roofY) * 0.5, (model.layout.zDoorRear + model.layout.zRearDoorRear) * 0.5]);
-          }
-          const movingWorld = s > 0 ? glassParts.moving : mirrorFacesX([glassParts.moving])[0];
-          glassMesh = buildQuadShellMesh(`door_glass_${side}`, translateFaces([movingWorld], piv), glassT, glassMat, 'glass');
-          attachInnerWindowPocket(doorGroup, s, side, glassParts.verticalX, model.layout.zRearDoorRear, model.layout.zDoorRear, piv);
-        }
-        const handle = boxMesh(
-          `door_handle_${side}`, [0.022, 0.044, 0.12],
-          [s * 0.018, beltY - 0.02 - piv[1], model.layout.zRearDoorRear + 0.08 - piv[2]], trimMat,
-        );
-        handle.add(makeEmpty(`IK_DoorHandle_${side.toUpperCase()}`, [s > 0 ? 0.052 : -0.052, 0, 0]));
-        doorGroup.add(handle);
-        chassisGroup.add(doorGroup);
-        registerPart(`door_${side}`, doorGroup, 19, [s * xOut, (ySill + roofY) * 0.5, (model.layout.zDoorRear + model.layout.zRearDoorRear) * 0.5], true);
-        // Hinged at the front edge; same sign convention as the front doors (swings out, trailing edge rearward).
-        joints.push({
-          nodeName: `door_${side}`, connectedNodeName: 'Chassis', role: s > 0 ? 'door_rl' : 'door_rr',
-          kind: 'revolute', axis: [0, 1, 0], limits: s > 0 ? [-1.18, 0] : [0, 1.18],
-          stiffness: 65, damping: 14, massKg: 19, breakawayImpulseNs: 2400,
-        });
-        if (glassMesh) {
-          attachRollDownWindow(
-            doorGroup,
-            side,
-            glassMesh,
-            [s * xOut, (beltY + roofY) * 0.5, (model.layout.zDoorRear + model.layout.zRearDoorRear) * 0.5],
-          );
-        }
-      }
-    }
-
-    const truckbed = new THREE.Group();
-    truckbed.name = 'truckbed';
-    for (const s of [1, -1] as const) {
-      const name = s > 0 ? 'truckbed_side_l' : 'truckbed_side_r';
-      const mesh = addSharedShell(truckbed, name, s > 0 ? p.bed_side_l : p.bed_side_r, wallT, mat('bed_quarter'));
-      partsByName.set(name, mesh);
-    }
-    chassisGroup.add(truckbed);
-    registerPart('truckbed', truckbed, r3(spec.baseMassKg * 0.11), [0, (ySill + beltY) * 0.5, (zCabBack + zRear) * 0.5]);
-    for (const s of [1, -1] as const) {
-      const name = s > 0 ? 'lime_corner_l' : 'lime_corner_r';
-      const corner = addSharedShell(chassisGroup, name, s > 0 ? p.lime_corner_l : p.lime_corner_r, wallT, mat('grille'));
-      registerPart(name, corner, 3, [s * xTailOut, (ySill + yRearBelt) * 0.5, zRear + 0.05]);
-    }
-    const tubMesh = buildQuadShellMesh('bed_tub', model.bedTubFaces, pickupSpec.bedWallThicknessM, mat('bed_inner'), 'static_part');
-    chassisGroup.add(tubMesh);
-    registerPart('bed_tub', tubMesh, 18, [0, model.layout.bedFloorY, (zCabBack + zRearTop) * 0.5]);
-
-    const tgPiv = model.hinges.tailgate;
-    const tgGroup = new THREE.Group();
-    tgGroup.name = 'tailgate';
-    tgGroup.position.set(...tgPiv);
-    addSharedShell(tgGroup, 'tailgate_panel', p.tailgate, wallT, mat('tailgate'), tgPiv);
-    tgGroup.add(buildFilletedPlateMesh(
-      'tailgate_latch', [0.18, 0.036, 0.016],
-      [0, yRearBelt - 0.075 - tgPiv[1], zRearTop - tgPiv[2] - 0.008], trimMat, 0.28,
-    ));
-    chassisGroup.add(tgGroup);
-    registerPart('tailgate', tgGroup, 20, [0, (ySill + yRearBelt) * 0.5, zRear], true);
-    joints.push({
-      nodeName: 'tailgate', connectedNodeName: 'Chassis', role: 'tailgate', kind: 'revolute',
-      axis: [1, 0, 0], limits: [-1.57, 0], stiffness: 55, damping: 10,
-      massKg: 20, breakawayImpulseNs: 2200,
-    });
-
-    if (loadout.fenderFlares) {
-      const flareMat = mat('fender_flare');
-      for (let i = 0; i < model.masterHull.arches.length; i++) {
-        const arch = model.masterHull.arches[i];
-        const inner = arch.points.map((pt) => [pt.z, pt.y] as [number, number]);
-        const outer = arch.points.map((pt) => {
-          const dz = pt.z - arch.centerZ;
-          const dy = pt.y - arch.centerY;
-          const len = Math.hypot(dz, dy) || 1;
-          return [pt.z + (dz / len) * 0.06, pt.y + (dy / len) * 0.06] as [number, number];
-        });
-        const FLARE_PROUD = 0.07;
-        const ribbonL: ShellFace[] = [];
-        for (let k = 0; k + 1 < inner.length; k++) {
-          // Outer edge lies flush on the real hull skin; inner (arch-lip) edge stands proud.
-          const bodyX = (pt: [number, number]) => xOutAt(pt[0], Math.min(pt[1], beltY));
-          ribbonL.push([
-            [bodyX(inner[k]) + FLARE_PROUD, inner[k][1], inner[k][0]],
-            [bodyX(outer[k]), outer[k][1], outer[k][0]],
-            [bodyX(outer[k + 1]), outer[k + 1][1], outer[k + 1][0]],
-            [bodyX(inner[k + 1]) + FLARE_PROUD, inner[k + 1][1], inner[k + 1][0]],
-          ]);
-        }
-        for (const s of [1, -1] as const) {
-          const name = `fender_flare_${i}_${s > 0 ? 'l' : 'r'}`;
-          const flare = buildQuadShellMesh(
-            name, s > 0 ? ribbonL : mirrorFacesX(ribbonL), wallT, flareMat, 'static_part',
-          );
-          chassisGroup.add(flare);
-          registerPart(name, flare, 2.5, [s * (xOut + 0.035), (ySill + beltY) * 0.5, arch.centerZ]);
-        }
-      }
-    }
-    flushSharedShells();
-  } else {
-  const hoodPivotPos: Vec3 = [0, beltY, zCowl];
-  const xHoodSplit = Math.min(xSeam, Math.max(0.05, xOut - VEHICLE_GAUGE.cabFrameWidthM));
-  const xHoodSplitFront = Math.min(xSeamFront, Math.max(0.05, xNoseOut - VEHICLE_GAUGE.cabFrameWidthM));
-  const hoodFacesWorld: ShellFace[] =
-    xSeam - xHoodSplit > 1e-4 && xSeamFront - xHoodSplitFront > 1e-4
-      ? [
-          [
-            [xSeam, beltY, zCowl],
-            [xHoodSplit, beltY, zCowl],
-            [xHoodSplitFront, yNoseBelt, zFront],
-            [xSeamFront, yNoseBelt, zFront],
-          ],
-          [
-            [xHoodSplit, beltY, zCowl],
-            [-xHoodSplit, beltY, zCowl],
-            [-xHoodSplitFront, yNoseBelt, zFront],
-            [xHoodSplitFront, yNoseBelt, zFront],
-          ],
-          [
-            [-xHoodSplit, beltY, zCowl],
-            [-xSeam, beltY, zCowl],
-            [-xSeamFront, yNoseBelt, zFront],
-            [-xHoodSplitFront, yNoseBelt, zFront],
-          ],
-        ]
-      : [
-          [
-            [xSeam, beltY, zCowl],
-            [-xSeam, beltY, zCowl],
-            [-xSeamFront, yNoseBelt, zFront],
-            [xSeamFront, yNoseBelt, zFront],
-          ],
-        ];
-  const hoodPivot = new THREE.Group();
-  hoodPivot.name = 'hood';
-  hoodPivot.position.set(hoodPivotPos[0], hoodPivotPos[1], hoodPivotPos[2]);
-  addSharedShell(hoodPivot, 'hood_shell', hoodFacesWorld, wallT, mat('hood'), hoodPivotPos);
-  chassisGroup.add(hoodPivot);
-  registerPart('hood', hoodPivot, 22, [0, (beltY + yNoseBelt) * 0.5, (zCowl + zFront) * 0.5], true);
-  joints.push({
-    nodeName: 'hood', connectedNodeName: 'Chassis', role: 'hood',
-    kind: 'revolute', axis: [1, 0, 0],
-    limits: [-1.05, 0], stiffness: 300, damping: 24, massKg: 22, breakawayImpulseNs: 2800,
-  });
-
-  const xNoseSill = xOutAt(zFront, ySill);
-  const fenderSideFaces = buildSideSkinShapeFacesWithArches(
-    zCowl,
-    zFront,
-    () => ySill,
-    yBeltAtFrontClip,
-    xOutAt,
-    allArches,
-    zRear,
-    zFront
-  );
-  const fenderFacesL: ShellFace[] = [
-    ...fenderSideFaces,
-    [[xOut, beltY, zCowl], [xSeam, beltY, zCowl], [xSeamFront, yNoseBelt, zFront], [xNoseOut, yNoseBelt, zFront]],
-    [[xSeamFront, ySill, zFront], [xNoseSill, ySill, zFront], [xNoseOut, yNoseBelt, zFront], [xSeamFront, yNoseBelt, zFront]],
-  ];
+  // Front fenders (breakaway fixed joints)
+  const fenderMat = mat('fender');
   for (const s of [1, -1] as const) {
-    attachBreakawayFender(s, s > 0 ? fenderFacesL : mirrorFacesX(fenderFacesL), mat('fender'));
-  }
-
-  const sortedArchesAsc = [...allArches].sort((a, b) => a.az - b.az);
-  const rockerFacesL: ShellFace[] = [];
-  let rCursor = zRear;
-  const pushRockerSegment = (zA: number, zB: number) => {
-    const stops = [zA];
-    if (zCabBack > zA + 1e-4 && zCabBack < zB - 1e-4) stops.push(zCabBack);
-    if (zCowl > zA + 1e-4 && zCowl < zB - 1e-4) stops.push(zCowl);
-    stops.push(zB);
-    for (let i = 0; i + 1 < stops.length; i++) {
-      const za = stops[i], zb = stops[i + 1];
-      if (zb - za < 0.005) continue;
-      rockerFacesL.push([
-        [xOutAt(za, floorY), floorY, za],
-        [xOutAt(za, ySill), ySill, za],
-        [xOutAt(zb, ySill), ySill, zb],
-        [xOutAt(zb, floorY), floorY, zb],
-      ]);
-    }
-  };
-  for (const a of sortedArchesAsc) {
-    const zStop = Math.min(zFront, Math.max(rCursor, a.zLo));
-    if (zStop - rCursor > 0.01) {
-      pushRockerSegment(rCursor, zStop);
-    }
-    rCursor = Math.min(zFront, Math.max(rCursor, a.zHi));
-  }
-  if (zFront - rCursor > 0.01) {
-    pushRockerSegment(rCursor, zFront);
-  }
-  if (rockerFacesL.length > 0) {
-    addMirroredShellPair(chassisGroup, 'rocker_l', 'rocker_r', rockerFacesL, wallT, mat('rocker'), {
-      massKg: 10,
-      centerL: [xSill, (floorY + ySill) * 0.5, 0],
+    const side = s > 0 ? 'fl' : 'fr';
+    const name = `fender_${side}` as const;
+    const piv: Vec3 = [s * xOut, (beltY + ySill) * 0.5, (planes.zCowl + planes.zFront) * 0.5];
+    const fenderMassKg = r3(spec.baseMassKg * 0.045);
+    chassisGroup.add(makeEmpty(`Socket_Fender_${side.toUpperCase()}`, piv));
+    const fenderGroup = new THREE.Group();
+    fenderGroup.name = name;
+    fenderGroup.position.set(piv[0], piv[1], piv[2]);
+    const mesh = buildHullPanelMesh(`${name}_shell`, name, fenderMat, piv);
+    if (mesh) fenderGroup.add(mesh);
+    chassisGroup.add(fenderGroup);
+    registerPart(name, fenderGroup, fenderMassKg, piv, true);
+    joints.push({
+      nodeName: name,
+      connectedNodeName: 'Chassis',
+      role: 'fender',
+      kind: 'fixed',
+      axis: [0, 1, 0],
+      limits: [0, 0],
+      stiffness: 0,
+      damping: 0,
+      massKg: fenderMassKg,
+      breakawayImpulseNs: 1850,
     });
   }
 
+  // Purple Rocker Sills (clean structured quads spanning between wheel arches)
+  {
+    const sortedArchesAsc = [...indexedHull.arches].sort((a, b) => a.cz - b.cz);
+    const rockerFacesL: ShellFace[] = [];
+    let rCursor = planes.zRear;
+    const pushRockerSegment = (zA: number, zB: number) => {
+      const stops = [zA];
+      if (planes.zCabBack > zA + 1e-4 && planes.zCabBack < zB - 1e-4) stops.push(planes.zCabBack);
+      if (planes.zCowl > zA + 1e-4 && planes.zCowl < zB - 1e-4) stops.push(planes.zCowl);
+      stops.push(zB);
+      for (let i = 0; i + 1 < stops.length; i++) {
+        const za = stops[i], zb = stops[i + 1];
+        if (zb - za < 0.008) continue;
+        rockerFacesL.push([
+          [xOutAt(za, floorY), floorY, za],
+          [xOutAt(za, ySill), ySill, za],
+          [xOutAt(zb, ySill), ySill, zb],
+          [xOutAt(zb, floorY), floorY, zb],
+        ]);
+      }
+    };
+    for (const a of sortedArchesAsc) {
+      const halfSpan = a.r > Math.max(0, ySill - a.cy) ? Math.sqrt(Math.max(0, a.r * a.r - Math.max(0, ySill - a.cy) ** 2)) : 0;
+      const zLo = a.cz - halfSpan;
+      const zHi = a.cz + halfSpan;
+      const zStop = Math.min(planes.zFront, Math.max(rCursor, zLo));
+      if (zStop - rCursor > 0.01) pushRockerSegment(rCursor, zStop);
+      rCursor = Math.min(planes.zFront, Math.max(rCursor, zHi));
+    }
+    if (planes.zFront - rCursor > 0.01) pushRockerSegment(rCursor, planes.zFront);
+    if (rockerFacesL.length > 0) {
+      const rockerMat = mat('rocker');
+      const rL = buildQuadShellMesh('rocker_l', rockerFacesL, wallT, rockerMat, 'static_part');
+      const rR = buildQuadShellMesh('rocker_r', mirrorFacesX(rockerFacesL), wallT, rockerMat, 'static_part');
+      chassisGroup.add(rL, rR);
+      registerPart('rocker_l', rL, 10, [xSill, (floorY + ySill) * 0.5, 0]);
+      registerPart('rocker_r', rR, 10, [-xSill, (floorY + ySill) * 0.5, 0]);
+    }
+  }
+
+  // Optional Wheel-Arch Fender Flares (sampled cleanly along indexedHull.arches)
   if (loadout.fenderFlares) {
     const flareMat = mat('fender_flare');
-    const flareOut = 2 * U;
-    for (let i = 0; i < allArches.length; i++) {
-      const a = allArches[i];
-      if (a.curvePts.length < 2) continue;
-      const ptsIn: [number, number][] = a.curvePts.map((cp, idx) => {
-        const dz = idx === 0 ? -wallT : idx === a.curvePts.length - 1 ? wallT : 0;
-        const dy = idx === 0 || idx === a.curvePts.length - 1 ? 0 : wallT;
-        return [cp.z + dz, Math.min(beltY - U, cp.y + dy)];
-      });
-      const ptsLip: [number, number][] = a.curvePts.map((cp, idx) => {
-        const dz = idx === 0 ? -3 * U : idx === a.curvePts.length - 1 ? 3 * U : 0;
-        const dy = idx === 0 || idx === a.curvePts.length - 1 ? 0 : 3 * U;
-        return [cp.z + dz, Math.min(beltY - U, cp.y + dy)];
-      });
-      const flareFacesL: ShellFace[] = [];
-      for (let k = 0; k + 1 < ptsIn.length; k++) {
-        const [zi0, yi0] = ptsIn[k], [zi1, yi1] = ptsIn[k + 1];
-        const [zo0, yo0] = ptsLip[k], [zo1, yo1] = ptsLip[k + 1];
-        flareFacesL.push([
+    const flareOut = 0.055;
+    const flareBand = 0.065;
+    const segs = 6 * hullLod;
+    for (let i = 0; i < indexedHull.arches.length; i++) {
+      const a = indexedHull.arches[i];
+      const ribbonL: ShellFace[] = [];
+      const innerPts: [number, number][] = [];
+      const outerPts: [number, number][] = [];
+      for (let k = 0; k <= segs; k++) {
+        const th = (Math.PI * k) / segs;
+        const cz = a.cz + a.r * Math.cos(th);
+        const cy = a.cy + a.r * Math.sin(th);
+        if (cy < ySill - 0.01) continue;
+        const clampedY = Math.min(beltY - U, Math.max(ySill, cy));
+        const oz = a.cz + (a.r + flareBand) * Math.cos(th);
+        const oy = Math.min(beltY - U * 0.5, Math.max(ySill, a.cy + (a.r + flareBand) * Math.sin(th)));
+        innerPts.push([cz, clampedY]);
+        outerPts.push([oz, oy]);
+      }
+      for (let k = 0; k + 1 < innerPts.length; k++) {
+        const [zi0, yi0] = innerPts[k], [zi1, yi1] = innerPts[k + 1];
+        const [zo0, yo0] = outerPts[k], [zo1, yo1] = outerPts[k + 1];
+        ribbonL.push([
           [xOutAt(zi0, yi0) + flareOut, yi0, zi0],
-          [xOutAt(zo0, yo0) + wallT * 0.5, yo0, zo0],
-          [xOutAt(zo1, yo1) + wallT * 0.5, yo1, zo1],
+          [xOutAt(zo0, yo0) + 0.006, yo0, zo0],
+          [xOutAt(zo1, yo1) + 0.006, yo1, zo1],
           [xOutAt(zi1, yi1) + flareOut, yi1, zi1],
         ]);
       }
-      for (const s of [1, -1] as const) {
-        const fName = `fender_flare_${i}_${s > 0 ? 'l' : 'r'}`;
-        const flare = buildQuadShellMesh(fName, s > 0 ? flareFacesL : mirrorFacesX(flareFacesL), wallT, flareMat, 'static_part');
-        chassisGroup.add(flare);
-        registerPart(fName, flare, 2.5, [s * (xOut + flareOut * 0.5), (ySill + a.yTop) * 0.5, a.az]);
+      if (ribbonL.length > 0) {
+        for (const s of [1, -1] as const) {
+          const fName = `fender_flare_${i}_${s > 0 ? 'l' : 'r'}`;
+          const flare = buildQuadShellMesh(fName, s > 0 ? ribbonL : mirrorFacesX(ribbonL), wallT * 0.8, flareMat, 'static_part');
+          chassisGroup.add(flare);
+          registerPart(fName, flare, 2.5, [s * (xOut + flareOut * 0.5), (ySill + a.cy + a.r) * 0.5, a.cz]);
+        }
       }
     }
   }
 
-  // ============================================================================
-  // 4. GREENHOUSE CABIN (`THREE.Shape` ROOF + MOONROOF HOLE, GLASS FRAMES, DOORS)
-  // ============================================================================
-  const roofMat = mat('cab_roof');
-  const cabGroup = new THREE.Group();
-  cabGroup.name = 'cab_roof';
-
-  const bandW = VEHICLE_GAUGE.cabFrameWidthM;
-  const frameW = bandW;
-  const pillarW = bandW;
-  const G = VEHICLE_GAUGE;
-  const isCoupe = spec.id === 'car-2door-trunk';
-  const isSedan = spec.id === 'car-4door-trunk';
-  const isMinivan = spec.id === 'minivan';
-  const isSuv = spec.id === 'suv-4door';
-  const hasRearRevoluteDoors = isSedan || isSuv;
-  const hasLiftgate = isMinivan || isSuv;
-  const shutHalf = 0.003;
-  const cabLenZ = Math.max(0.8, zCowl - zCabBack);
-
-  const rawFDoorRear = isCoupe
-    ? zCowl - cabLenZ * 0.62
-    : isSedan
-      ? zCowl - cabLenZ * 0.44
-      : isSuv
-        ? zCowl - cabLenZ * 0.34
-        : isMinivan
-          ? zCowl - cabLenZ * 0.30
-          : zCabBack + pillarW;
-  const zDoorRear = THREE.MathUtils.clamp(rawFDoorRear, zCabBack + pillarW * 3, zCowl - 0.52);
-  const zDoorRearTop = THREE.MathUtils.clamp(zDoorRear, zRoofRear + pillarW * 2.5, zRoofFront - pillarW * 2);
-
-  const zBPillarFrontBot = zDoorRear - shutHalf;
-  const zBPillarFrontTop = zDoorRearTop - shutHalf;
-  const zBPillarRearBot = zBPillarFrontBot - pillarW;
-  const zBPillarRearTop = zBPillarFrontTop - pillarW;
-
-  const zRDoorFrontBot = zBPillarRearBot - shutHalf;
-  const zRDoorFrontTop = zBPillarRearTop - shutHalf;
-  const zRDoorRearBot = isSedan
-    ? zCabBack + pillarW
-    : isSuv
-      ? Math.max(zCabBack + 0.44, zRDoorFrontBot - cabLenZ * 0.32)
-      : isMinivan
-        ? Math.max(zCabBack + 0.52, zRDoorFrontBot - cabLenZ * 0.36)
-        : zBPillarRearBot;
-  const zRDoorRearTop = hasRearRevoluteDoors || isMinivan
-    ? Math.min(zRDoorFrontTop - pillarW * 2, Math.max(zRDoorRearBot, zRoofRear + pillarW))
-    : zBPillarRearTop;
-
-  const roofZRaw = [
-    zRoofRear,
-    zRDoorRearTop,
-    zBPillarRearTop,
-    zDoorRearTop,
-    zRoofFront - pillarW,
-    zRoofFront,
-  ]
-    .filter((z) => z >= zRoofRear - 1e-6 && z <= zRoofFront + 1e-6)
-    .sort((a, b) => a - b);
-  const roofZStops: number[] = [];
-  for (const z of roofZRaw) {
-    if (roofZStops.length === 0 || z - roofZStops[roofZStops.length - 1] > 1e-4) roofZStops.push(z);
-  }
-
-  const roofLenZ = zRoofFront - zRoofRear;
-  const hasMoonroof = loadout.moonroof && roofLenZ > G.moonroofMinRoofLenM;
-  const mrHalfW = xRoofIn * G.moonroofHalfWidthFraction;
-  const mrSpanZ = Math.min(G.moonroofSpanMaxM, roofLenZ * G.moonroofSpanFraction);
-  const mrCenterZ = (zRoofFront + zRoofRear) * 0.5;
-  const mrZ0 = mrCenterZ - mrSpanZ * 0.5;
-  const mrZ1 = mrCenterZ + mrSpanZ * 0.5;
-
-  const xPillarInBot = xOut - frameW;
-  const xPillarInTop = xRoofOut - frameW;
-  const rearWindowDropM = isPickupArchetype(spec.id) ? G.pickupRearWindowDropM : 0;
-  // Must strictly exceed `wallT` (`>= 1.5 * U`) so 90° backlight top bars never collapse their inner mitered quad to zero height.
-  const windowFrameW = Math.max(1.5 * U, frameW - G.windowLinerShaveM);
-  const roofRearY = roofY - rearWindowDropM;
-
-  const roofMainStartZ = rearWindowDropM > 0 ? zDoorRearTop : zRoofRear;
-  const roofMainZStops = roofZStops.filter((z) => z >= roofMainStartZ - 1e-6);
-  const roofOuterLoop: Vec3[] = [
-    ...roofMainZStops.map((z) => [xRoofOut, roofY, z] as Vec3),
-    [xPillarInTop, roofY, zRoofFront],
-    [-xPillarInTop, roofY, zRoofFront],
-    ...roofMainZStops.slice().reverse().map((z) => [-xRoofOut, roofY, z] as Vec3),
-    [-xPillarInTop, roofY, roofMainStartZ],
-    [xPillarInTop, roofY, roofMainStartZ],
-  ];
-  const roofHoles: Vec3[][] = hasMoonroof
-    ? [[[mrHalfW, roofY, mrZ0], [-mrHalfW, roofY, mrZ0], [-mrHalfW, roofY, mrZ1], [mrHalfW, roofY, mrZ1]]]
-    : [];
-  const roofRearFaces: ShellFace[] = [];
-  if (rearWindowDropM > 0) {
-    const rearXs = [-xRoofOut, -xPillarInTop, xPillarInTop, xRoofOut];
-    for (let i = 0; i + 1 < rearXs.length; i++) {
-      const xLeft = rearXs[i], xRight = rearXs[i + 1];
-      roofRearFaces.push([[xRight, roofRearY, zRoofRear], [xLeft, roofRearY, zRoofRear], [xLeft, roofY, zDoorRearTop], [xRight, roofY, zDoorRearTop]]);
-    }
-  }
-  const roofFaces: ShellFace[] = [
-    ...triangulateCoplanarShapeToFaces3D(roofOuterLoop, roofHoles, [0, 1, 0]),
-    ...roofRearFaces,
-  ];
-
-  const aPillarFacesL: ShellFace[] = [
-    [[xOut, beltY, zCowl - pillarW], [xRoofOut, roofY, zRoofFront - pillarW], [xRoofOut, roofY, zRoofFront], [xOut, beltY, zCowl]],
-    [[xPillarInBot, beltY, zCowl], [xOut, beltY, zCowl], [xRoofOut, roofY, zRoofFront], [xPillarInTop, roofY, zRoofFront]],
-  ];
-
-  const bPillarFacesL: ShellFace[] = [
-    [[xOut, beltY, zBPillarRearBot], [xRoofOut, roofY, zBPillarRearTop], [xRoofOut, roofY, zBPillarFrontTop], [xOut, beltY, zBPillarFrontBot]],
-    ...(hasRearRevoluteDoors || isMinivan
-      ? buildSideSkinShapeFacesWithArches(zBPillarRearBot, zBPillarFrontBot, () => ySill, () => beltY, xOutAt, allArches, zRear, zFront)
-      : []),
-  ];
-
-  const cPillarStartBot = hasRearRevoluteDoors || isMinivan ? zRDoorRearBot - shutHalf : zBPillarRearBot;
-  const cPillarStartTop = hasRearRevoluteDoors || isMinivan ? zRDoorRearTop - shutHalf : zBPillarRearTop;
-  let cabQuarterGlassL: ShellFace | null = null;
-  let cPillarFacesL: ShellFace[] = [];
-  if ((isCoupe || isMinivan || isSuv) && cPillarStartBot - zCabBack > pillarW * 2.2 && cPillarStartTop - zRoofRear > pillarW * 2.2) {
-    const qOuter: [Vec3, Vec3, Vec3, Vec3] = [
-      [xOut, beltY, zCabBack],
-      [xRoofOut, roofRearY, zRoofRear],
-      [xRoofOut, roofY, cPillarStartTop],
-      [xOut, beltY, cPillarStartBot],
-    ];
-    const qFrameW = Math.min(bandW, Math.max(0.025, Math.min(cPillarStartBot - zCabBack, cPillarStartTop - zRoofRear) * 0.25));
-    const qFramed = tryMiteredQuadFrame(...qOuter, qFrameW);
-    if (qFramed) {
-      cPillarFacesL = triangulateCoplanarShapeToFaces3D(qOuter, [qFramed.innerQuad], [1, 0.15, 0]);
-      cabQuarterGlassL = qFramed.innerQuad;
-    } else {
-      cPillarFacesL = [qOuter];
-    }
-  } else {
-    cPillarFacesL = [
-      [[xOut, beltY, zCabBack], [xRoofOut, roofRearY, zRoofRear], [xRoofOut, roofY, cPillarStartTop], [xOut, beltY, cPillarStartBot]],
-      [[xOut, beltY, zCabBack], [xPillarInBot, beltY, zCabBack], [xPillarInTop, roofRearY, zRoofRear], [xRoofOut, roofRearY, zRoofRear]],
-    ];
-  }
-
-  const wsSpec = buildSymmetricWindowFrame(xPillarInBot, beltY, zCowl, xPillarInTop, roofY, zRoofFront, windowFrameW, false);
-  const rwSpec =
-    rearWindowDropM > 0
-      ? buildPickupRearWindowFrame(xPillarInBot, beltY, beltY - rearWindowDropM, zCabBack, xPillarInTop, roofRearY, zRoofRear, windowFrameW)
-      : buildSymmetricWindowFrame(xPillarInBot, beltY, zCabBack, xPillarInTop, roofRearY, zRoofRear, windowFrameW, true);
-
-  const wsFrameMat = makeMat('Mat_WindshieldFrame', 0x4b636e, flat, { roughness: 0.52, metalness: 0.2 });
-  const chmslMat = makeMat('Mat_ChmslRed', 0xdc2626, flat, { emissive: 0xef4444, roughness: 0.25 });
-
-  const hoodRearNormal = computeUnitFaceNormal(hoodFacesWorld[0]);
-  if (!hoodRearNormal) throw new Error('buildProceduralVehicle: hood rear face is degenerate');
-  const firewallTopY = beltY - hoodRearNormal[1] * wallT;
-  const firewallOuterZ = zCowl - hoodRearNormal[2] * wallT;
-  const fwBotY = floorY + floorT;
-  const xBulkBot = xSill - wallT;
-  const xBulkTop = xOut - wallT;
-  const xSplashClear = Math.max(0.08, Math.min(xBulkBot - U, xWellIn - U));
-  const chassisArchPts = buildMasterArchPolyline(zRear, zFront, allArches, () => ySill).map((p) => ({ z: p.z, y: p.y > ySill + 1e-4 ? p.y : fwBotY }));
-  const firewallCabFaceZ = firewallOuterZ - wallT;
-  const maxArchOverSpan = (zA: number, zB: number): number => {
-    const lo = Math.min(zA, zB), hi = Math.max(zA, zB);
-    let ym = Math.max(evalPolylineY(chassisArchPts, lo), evalPolylineY(chassisArchPts, hi));
-    for (const p of chassisArchPts) {
-      if (p.z >= lo && p.z <= hi && p.y > ym) ym = p.y;
-    }
-    return ym;
-  };
-  const yFwOuter = Math.min(firewallTopY - U, Math.max(fwBotY, maxArchOverSpan(firewallCabFaceZ, firewallOuterZ) + U));
-  const firewallLoop: Vec3[] =
-    yFwOuter > fwBotY + 1e-4 && xSplashClear < xBulkBot - 1e-4
-      ? [
-          [-xSplashClear, fwBotY, firewallOuterZ],
-          [xSplashClear, fwBotY, firewallOuterZ],
-          [xSplashClear, yFwOuter, firewallOuterZ],
-          [xBulkBot, yFwOuter, firewallOuterZ],
-          [xBulkTop, firewallTopY, firewallOuterZ],
-          [-xBulkTop, firewallTopY, firewallOuterZ],
-          [-xBulkBot, yFwOuter, firewallOuterZ],
-          [-xSplashClear, yFwOuter, firewallOuterZ],
-        ]
-      : [
-          [-xBulkBot, fwBotY, firewallOuterZ],
-          [xBulkBot, fwBotY, firewallOuterZ],
-          [xBulkTop, firewallTopY, firewallOuterZ],
-          [-xBulkTop, firewallTopY, firewallOuterZ],
-        ];
-  const firewallMesh = new THREE.Mesh(
-    extrudeCoplanarPolygon3D(firewallLoop, [], wallT, { hintOutward: [0, 0, 1] }),
-    mat('cab_back'),
-  );
-  firewallMesh.name = 'cab_frontwall';
-  firewallMesh.castShadow = true;
-  firewallMesh.receiveShadow = true;
-
-  const cabBackSideFacesL: ShellFace[] = buildSideSkinShapeFacesWithArches(
-    zCabBack,
-    cPillarStartBot,
-    () => ySill,
-    () => beltY,
-    xOutAt,
-    allArches,
-    zRear,
-    zFront,
-  );
-
-  addSharedShell(cabGroup, 'roof_cap', roofFaces, wallT, roofMat);
-  addMirroredShellPair(cabGroup, 'a_pillar_front_l', 'a_pillar_front_r', aPillarFacesL, wallT, roofMat);
-  addMirroredShellPair(cabGroup, 'b_pillar_l', 'b_pillar_r', bPillarFacesL, wallT, roofMat);
-  addSharedShell(cabGroup, 'windshield_frame', wsSpec.frameFaces, wallT, wsFrameMat);
-  addMirroredShellPair(cabGroup, 'c_pillar_l', 'c_pillar_r', [...cPillarFacesL, ...cabBackSideFacesL], wallT, roofMat);
-  if (!isMinivan) {
-    addSharedShell(cabGroup, 'rear_window_frame', rwSpec.frameFaces, wallT, wsFrameMat);
-  }
-  const chmslH = 0.024;
-  cabGroup.add(boxMesh('cab_chmsl', [0.24, chmslH, 0.024], [0, roofY + chmslH * 0.5, zRoofRear + 0.036], chmslMat));
-  chassisGroup.add(cabGroup, firewallMesh);
-  registerPart('cab_roof', cabGroup, r3(spec.baseMassKg * 0.09 + 4), [0, (beltY + roofY) * 0.5, (zRoofFront + zRoofRear) * 0.5]);
-  registerPart('cab_frontwall', firewallMesh, r3(spec.baseMassKg * 0.18), [0, (fwBotY + firewallTopY) * 0.5, firewallOuterZ - wallT * 0.5]);
-
-  // Exact cross-section cab-back bulkhead clearing rear wheel arches and pickup dropped rear window
+  // Cab roof + pillars + CHMSL + inner B-pillar & door-jamb shut-line backing flanges (0 sky leak!)
   {
-    const yBwCenterTop = beltY - rearWindowDropM;
-    const yBwOuter = Math.min(yBwCenterTop - U, Math.max(fwBotY, maxArchOverSpan(zCabBack, zCabBack + wallT) + U));
-    const xWinStep = Math.min(xBulkTop - 1e-4, xPillarInBot);
-    const cabBackLoop: Vec3[] = [];
-    if (yBwOuter > fwBotY + 1e-4 && xSplashClear < xBulkBot - 1e-4) {
-      cabBackLoop.push(
-        [xSplashClear, fwBotY, zCabBack],
-        [-xSplashClear, fwBotY, zCabBack],
-        [-xSplashClear, yBwOuter, zCabBack],
-        [-xBulkBot, yBwOuter, zCabBack],
-      );
-    } else {
-      cabBackLoop.push(
-        [xBulkBot, fwBotY, zCabBack],
-        [-xBulkBot, fwBotY, zCabBack],
-      );
+    const roofMat = mat('cab_roof');
+    const cabGroup = new THREE.Group();
+    cabGroup.name = 'cab_roof';
+    const cabMesh = buildHullPanelMesh('cab_shell', 'cab', roofMat);
+    if (cabMesh) cabGroup.add(cabMesh);
+
+    const chmslMat = makeMat('Mat_ChmslRed', 0xdc2626, false, { emissive: 0xef4444, roughness: 0.25 });
+    const chmslH = 0.024;
+    cabGroup.add(boxMesh('cab_chmsl', [0.24, chmslH, 0.024], [0, roofY + chmslH * 0.5, zRoofRear + 0.036], chmslMat));
+
+    // Inner B-pillar / shut-line backing flange sitting strictly inboard of outer door skins (`xOut - wallT - 0.012`)
+    // so zero background light can leak through the 6 mm door shut-line in side view, with 0 coplanar overlap.
+    const flangeT = 0.014;
+    const flangeZStops = [
+      planes.zDoorRear,
+      ...(planes.zRearDoorRear !== undefined ? [planes.zRearDoorRear] : []),
+    ];
+    for (let fi = 0; fi < flangeZStops.length; fi++) {
+      const zFlange = flangeZStops[fi];
+      const lowerH = Math.max(0.12, beltY - ySill);
+      const upperH = Math.max(0.12, roofY - beltY);
+      const upperDx = xOut - xRoofOut;
+      const upperLen = Math.hypot(upperDx, upperH);
+      const upperTilt = Math.atan2(upperDx, upperH);
+      const xLowerIn = Math.min(xSill, xOut) - wallT - flangeT * 0.5 - 0.004;
+      const xUpperMid = (xOut + xRoofOut) * 0.5 - wallT - flangeT * 0.5 - 0.004;
+      for (const s of [1, -1] as const) {
+        const tag = s > 0 ? 'l' : 'r';
+        cabGroup.add(
+          boxMesh(
+            `jamb_backing_lower_${fi}_${tag}`,
+            [flangeT, lowerH, 0.048],
+            [s * xLowerIn, ySill + lowerH * 0.5, zFlange],
+            trimMat,
+          ),
+        );
+        const upperPost = boxMesh(
+          `jamb_backing_upper_${fi}_${tag}`,
+          [flangeT, upperLen, 0.044],
+          [s * xUpperMid, beltY + upperH * 0.5, zFlange],
+          trimMat,
+        );
+        upperPost.rotation.z = s * upperTilt;
+        cabGroup.add(upperPost);
+      }
     }
-    if (rearWindowDropM > 1e-4 && xWinStep > 1e-4) {
-      cabBackLoop.push(
-        [-xBulkTop, beltY, zCabBack],
-        [-xWinStep, beltY, zCabBack],
-        [-xWinStep, yBwCenterTop, zCabBack],
-        [xWinStep, yBwCenterTop, zCabBack],
-        [xWinStep, beltY, zCabBack],
-        [xBulkTop, beltY, zCabBack],
-      );
-    } else {
-      cabBackLoop.push(
-        [-xBulkTop, beltY, zCabBack],
-        [xBulkTop, beltY, zCabBack],
-      );
+
+    chassisGroup.add(cabGroup);
+    registerPart('cab_roof', cabGroup, r3(spec.baseMassKg * 0.09 + 4), [0, (beltY + roofY) * 0.5, (zRoofFront + zRoofRear) * 0.5]);
+
+    const fwW = Math.max(0.2, (Math.min(xSill, xOut) - wallT * 1.5) * 2);
+    const fwH = Math.max(0.1, beltY - ySill - wallT * 0.5);
+    const firewall = boxMesh('cab_frontwall', [fwW, fwH, wallT], [0, ySill + fwH * 0.5, planes.zCowl - wallT * 1.2], mat('cab_back'));
+    chassisGroup.add(firewall);
+    registerPart('cab_frontwall', firewall, r3(spec.baseMassKg * 0.18), [0, (ySill + beltY) * 0.5, planes.zCowl - wallT * 0.5]);
+
+    const backwall = boxMesh('cab_backwall', [fwW, fwH, wallT], [0, ySill + fwH * 0.5, planes.zCabBack + wallT * 0.5], mat('cab_back'));
+    chassisGroup.add(backwall);
+    registerPart('cab_backwall', backwall, r3(spec.baseMassKg * 0.055), [0, (ySill + beltY) * 0.5, planes.zCabBack + wallT * 0.5]);
+
+    const wsMesh = buildInsetHullGlassMesh('windshield_glass', 'windshield');
+    if (wsMesh) {
+      chassisGroup.add(wsMesh);
+      registerPart('windshield_glass', wsMesh, 11, [0, (beltY + roofY) * 0.5, (planes.zCowl + zRoofFront) * 0.5]);
     }
-    if (yBwOuter > fwBotY + 1e-4 && xSplashClear < xBulkBot - 1e-4) {
-      cabBackLoop.push(
-        [xBulkBot, yBwOuter, zCabBack],
-        [xSplashClear, yBwOuter, zCabBack],
-      );
+
+    if (!hasLiftgate) {
+      const rearGlassMesh = buildInsetHullGlassMesh('rear_cab_glass', 'backlight');
+      if (rearGlassMesh) {
+        chassisGroup.add(rearGlassMesh);
+        registerPart('rear_cab_glass', rearGlassMesh, 8, [0, (beltY + roofY) * 0.5, (planes.zCabBack + zRoofRear) * 0.5]);
+      }
     }
-    const cabBackMesh = new THREE.Mesh(
-      extrudeCoplanarPolygon3D(cabBackLoop, [], wallT, { hintOutward: [0, 0, -1] }),
-      mat('cab_back'),
-    );
-    cabBackMesh.name = 'cab_backwall';
-    cabBackMesh.castShadow = true;
-    cabBackMesh.receiveShadow = true;
-    chassisGroup.add(cabBackMesh);
-    registerPart('cab_backwall', cabBackMesh, r3(spec.baseMassKg * 0.055), [0, (fwBotY + yBwCenterTop) * 0.5, zCabBack + wallT * 0.5]);
+
+    for (const [qName, qId, sx] of [
+      ['cab_quarter_glass_l', 'glass_quarter_l', 1],
+      ['cab_quarter_glass_r', 'glass_quarter_r', -1],
+    ] as const) {
+      const qMesh = buildInsetHullGlassMesh(qName, qId);
+      if (qMesh) {
+        chassisGroup.add(qMesh);
+        registerPart(qName, qMesh, 2.5, [sx * xOut, (beltY + roofY) * 0.5, (planes.zCabBack + (planes.zRearDoorRear ?? planes.zDoorRear)) * 0.5]);
+      }
+    }
+
+    const roofLenZ = zRoofFront - zRoofRear;
+    if (loadout.moonroof && roofLenZ > VEHICLE_GAUGE.moonroofMinRoofLenM) {
+      const mrHalfW = xRoofOut * 0.46;
+      const mrHalfLen = Math.min(0.34, roofLenZ * 0.22);
+      const mrCenterZ = (zRoofFront + zRoofRear) * 0.5;
+      const moonroof = new THREE.Group();
+      moonroof.name = 'moonroof';
+      moonroof.position.set(0, roofY + 0.008, mrCenterZ);
+      moonroof.add(boxMesh('moonroof_glass', [mrHalfW * 1.96, 0.014, mrHalfLen * 1.96], [0, 0, 0], glassMat));
+      chassisGroup.add(moonroof);
+      registerPart('moonroof', moonroof, 9, [0, roofY, mrCenterZ], true);
+      joints.push({
+        nodeName: 'moonroof',
+        connectedNodeName: 'Chassis',
+        role: 'moonroof',
+        kind: 'prismatic',
+        axis: [0, 0, -1],
+        limits: [0, r3(mrHalfLen * 1.7)],
+        stiffness: 40,
+        damping: 8,
+        massKg: 9,
+        breakawayImpulseNs: 1800,
+      });
+    }
   }
 
-  // Seat glass panes cleanly centered inside the frame channel (no overlap with frame inner lips).
-  const wsMesh = buildQuadShellMesh('windshield_glass', [offsetFaceInward(wsSpec.glassFace, glassChannelInset)], glassT, glassMat, 'glass');
-  chassisGroup.add(wsMesh);
-  registerPart('windshield_glass', wsMesh, 11, [0, (beltY + roofY) * 0.5, (zCowl + zRoofFront) * 0.5]);
-
-  if (!hasLiftgate) {
-    const rearGlassMesh = buildQuadShellMesh('rear_cab_glass', [offsetFaceInward(rwSpec.glassFace, glassChannelInset)], glassT, glassMat, 'glass');
-    chassisGroup.add(rearGlassMesh);
-    registerPart('rear_cab_glass', rearGlassMesh, 8, [0, (beltY + roofY) * 0.5, (zCabBack + zRoofRear) * 0.5]);
-  }
-  if (cabQuarterGlassL) {
-    for (const s of [1, -1] as const) {
-      const qName = s > 0 ? 'cab_quarter_glass_l' : 'cab_quarter_glass_r';
-      const qFaces = s > 0 ? [offsetFaceInward(cabQuarterGlassL, glassChannelInset)] : mirrorFacesX([offsetFaceInward(cabQuarterGlassL, glassChannelInset)]);
-      const qMesh = buildQuadShellMesh(qName, qFaces, glassT, glassMat, 'glass');
-      chassisGroup.add(qMesh);
-      registerPart(qName, qMesh, 2.5, [s * xOut, (beltY + roofY) * 0.5, (zCabBack + cPillarStartBot) * 0.5]);
-    }
-  }
-
-  if (hasMoonroof) {
-    const mrH = 0.014;
-    const mr = new THREE.Group();
-    mr.name = 'moonroof';
-    mr.position.set(0, roofY - wallT * 0.35, mrCenterZ);
-    const mrGlass = boxMesh('moonroof_glass', [mrHalfW * 1.98, mrH, mrSpanZ * 0.98], [0, 0, 0], glassMat);
-    mr.add(mrGlass);
-    chassisGroup.add(mr);
-    registerPart('moonroof', mr, 9, [0, roofY, mrCenterZ], true);
-    joints.push({
-      nodeName: 'moonroof', connectedNodeName: 'Chassis', role: 'moonroof',
-      kind: 'prismatic', axis: [0, 0, -1],
-      limits: [0, r3(mrSpanZ * 0.85)], stiffness: 40, damping: 8, massKg: 9, breakawayImpulseNs: 1800,
-    });
-  }
-
-  // Doors built with `THREE.Shape` lower arch skin + `THREE.Shape` upper window frame with `THREE.Path` hole
-  const buildDoorWindowFrameQuadsL = (
-    zFrontBot: number,
-    zFrontTop: number,
-    zBackBot: number,
-    zBackTop: number,
-    zWinFrontBot = zFrontBot,
-    zWinFrontTop = zFrontTop
-  ): { doorFaces: ShellFace[]; glassFace: ShellFace | null } => {
-    const lowerFaces = buildSideSkinShapeFacesWithArches(
-      zBackBot,
-      zFrontBot,
-      () => ySill,
-      () => beltY,
-      xOutAt,
-      allArches,
-      zRear,
-      zFront,
-      zWinFrontBot < zFrontBot - 1e-4 ? [zWinFrontBot] : []
-    );
-
-    const topSpan = zWinFrontTop - zBackTop;
-    const botSpan = zWinFrontBot - zBackBot;
-    if (topSpan <= 1e-3 || botSpan <= 1e-3) {
-      return { doorFaces: lowerFaces, glassFace: null };
-    }
-    const O0: Vec3 = [xOut, beltY, zBackBot];
-    const O1: Vec3 = [xRoofOut, roofY, zBackTop];
-    const O2: Vec3 = [xRoofOut, roofY, zWinFrontTop];
-    const O3: Vec3 = [xOut, beltY, zWinFrontBot];
-
-    const doorBandW = Math.min(bandW, Math.max(0.02, (Math.min(topSpan, botSpan) - 0.045) * 0.42));
-    const framed = tryMiteredQuadFrame(O0, O1, O2, O3, doorBandW);
-    if (!framed) {
-      return { doorFaces: [...lowerFaces, [O0, O1, O2, O3]], glassFace: null };
-    }
-    const upperFrameFaces = triangulateCoplanarShapeToFaces3D([O0, O1, O2, O3], [framed.innerQuad], [1, 0.2, 0]);
-    return { doorFaces: [...lowerFaces, ...upperFrameFaces], glassFace: framed.innerQuad };
-  };
-
-  const zFDoorFrontBot = zCowl;
-  const zFDoorFrontTop = zRoofFront;
-  const zFDoorRearBot = zDoorRear;
-  const zFDoorRearTop = zDoorRearTop;
-  const fDoorSpecL = buildDoorWindowFrameQuadsL(
-    zFDoorFrontBot,
-    zFDoorFrontTop,
-    zFDoorRearBot,
-    zFDoorRearTop,
-    zCowl - pillarW,
-    zRoofFront - pillarW
-  );
+  // Front Doors (`door_fl`, `door_fr`) — indexed-hull solid + rub strip + handle + mirror + 0° vertical roll-down window
   const doorFrontMat = mat('door_front');
-  const doorShellFacesL: ShellFace[] = fDoorSpecL.doorFaces;
-
+  const rubY = ySill + (beltY - ySill) * 0.30;
   for (const s of [1, -1] as const) {
     const side = s > 0 ? 'fl' : 'fr';
-    const piv: Vec3 = [s * xOut, ySill, zFDoorFrontBot];
-    const facesWorld = s > 0 ? doorShellFacesL : mirrorFacesX(doorShellFacesL);
+    const doorId = s > 0 ? 'door_fl' : 'door_fr';
+    const glassId = s > 0 ? 'glass_door_fl' : 'glass_door_fr';
+    const piv: Vec3 = [s * xOut, ySill, planes.zCowl];
     const doorGroup = new THREE.Group();
     doorGroup.name = `door_${side}`;
     doorGroup.position.set(piv[0], piv[1], piv[2]);
-    addSharedShell(doorGroup, `door_panel_${side}`, facesWorld, wallT, doorFrontMat, piv);
-    let glassMesh: THREE.Mesh | null = null;
-    if (fDoorSpecL.glassFace) {
-      const glassParts = partitionDoorGlassVertical(offsetFaceInward(fDoorSpecL.glassFace, glassChannelInset));
-      if (glassParts.fixed) {
-        const fixedWorld = s > 0 ? glassParts.fixed : mirrorFacesX([glassParts.fixed])[0];
-        const fixedGlass = buildQuadShellMesh(`door_quarter_glass_${side}`, translateFaces([fixedWorld], piv), glassT, glassMat, 'glass');
-        doorGroup.add(fixedGlass);
-        registerPart(`door_quarter_glass_${side}`, fixedGlass, 1, [s * xOut, (beltY + roofY) * 0.5, (zFDoorFrontBot + zFDoorRearBot) * 0.5]);
-      }
-      const movingWorld = s > 0 ? glassParts.moving : mirrorFacesX([glassParts.moving])[0];
-      glassMesh = buildQuadShellMesh(`door_glass_${side}`, translateFaces([movingWorld], piv), glassT, glassMat, 'glass');
-      attachInnerWindowPocket(doorGroup, s, side, glassParts.verticalX, zFDoorRearBot, zFDoorFrontBot, piv);
-    }
 
-    // Door group origin is the hinge. Children are in that frame. Shell geometry does not exist until flushSharedShells.
-    const [handleW, handleH, handleLen] = [0.022, 0.044, 0.12];
-    const handleShape = createShapeFromContours2D(
-      filletPolygon2D(
-        [
-          [-handleLen * 0.5, -handleH * 0.5],
-          [handleLen * 0.5, -handleH * 0.5],
-          [handleLen * 0.5, handleH * 0.5],
-          [-handleLen * 0.5, handleH * 0.5],
-        ],
-        handleH * 0.28,
-        2,
+    const panelMesh = buildHullPanelMesh(`door_panel_${side}`, doorId, doorFrontMat, piv);
+    if (panelMesh) doorGroup.add(panelMesh);
+
+    const doorSpanZ = Math.max(0.35, planes.zCowl - planes.zDoorRear);
+    const doorMidZ = (planes.zCowl + planes.zDoorRear) * 0.5;
+    doorGroup.add(
+      boxMesh(
+        `door_rub_${side}`,
+        [0.014, 0.038, Math.max(0.24, doorSpanZ - 0.06)],
+        [s * (xOutAt(doorMidZ, rubY) + 0.005) - piv[0], rubY - piv[1], doorMidZ - piv[2]],
+        trimMat,
       ),
-      [],
     );
-    const handle = buildExtrudedShapeMesh(
+
+    const handle = boxMesh(
       `door_handle_${side}`,
-      handleShape,
-      makePlaneBasis3D(
-        [s > 0 ? 0 : -handleW, (beltY - 0.02) - piv[1], (zFDoorRearBot + handleLen * 0.5) - piv[2]],
-        [0, 0, 1],
-        [0, 1, 0],
-      ),
-      handleW,
+      [0.022, 0.044, 0.12],
+      [s * 0.018, beltY - 0.045 - piv[1], planes.zDoorRear + 0.10 - piv[2]],
       trimMat,
     );
-    handle.add(makeEmpty(`IK_DoorHandle_${side.toUpperCase()}`, [s > 0 ? handleW + 0.03 : -0.03, 0, 0]));
+    handle.add(makeEmpty(`IK_DoorHandle_${side.toUpperCase()}`, [s > 0 ? 0.052 : -0.052, 0, 0]));
     doorGroup.add(handle);
 
     const mw = loadout.mirrorStyle === 'tow' ? 0.22 : loadout.mirrorStyle === 'aero' ? 0.14 : 0.17;
     const mh = loadout.mirrorStyle === 'tow' ? 0.18 : 0.11;
     const mirrorDepth = 0.085;
-    const mirrorPlaneT = 0.008;
-    const zWindowFront = fDoorSpecL.glassFace
-      ? Math.max(...fDoorSpecL.glassFace.map((p) => p[2]))
-      : zCowl - pillarW;
+    const zMirror = planes.zCowl - 0.07;
     const mg = new THREE.Group();
     mg.name = `mirror_${side}`;
-    mg.position.set(piv[0], beltY, zWindowFront);
-    const mHousing = buildLoftedCenterSolid(
+    mg.position.set(0, beltY - piv[1], zMirror - piv[2]);
+    const housing = buildLoftedCenterSolid(
       `mirror_housing_${side}`,
       { z: -mirrorDepth, yBot: 0.006, yTop: mh - 0.006, halfWBot: mw * 0.44, halfWTop: mw * 0.48 },
       { z: 0, yBot: mh * 0.18, yTop: mh * 0.84, halfWBot: mw * 0.36, halfWTop: mw * 0.32 },
       doorFrontMat,
     );
-    mHousing.position.x = s * mw * 0.5;
-    mg.add(mHousing);
-    mg.add(buildFilletedPlateMesh(
-      `mirror_plane_${side}`,
-      [mw * 0.82, mh * 0.76, mirrorPlaneT],
-      [s * mw * 0.5, mh * 0.5, -mirrorDepth - mirrorPlaneT * 0.5],
-      mirrorPlaneMat,
-      0.22,
-    ));
-    chassisGroup.add(mg);
-    registerPart(`mirror_${side}`, mg, 1.8, [piv[0] + s * mw * 0.5, beltY + mh * 0.5, zWindowFront - mirrorDepth * 0.5], true);
+    housing.position.x = s * (mw * 0.5 + 0.03);
+    const stalk = buildFilletedPlateMesh(
+      `mirror_stalk_${side}`,
+      [0.06, mh * 0.32, mirrorDepth * 0.55],
+      [s * 0.015, mh * 0.36, -mirrorDepth * 0.45],
+      trimMat,
+      0.2,
+    );
+    mg.add(
+      stalk,
+      housing,
+      buildFilletedPlateMesh(
+        `mirror_plane_${side}`,
+        [mw * 0.82, mh * 0.76, 0.008],
+        [s * (mw * 0.5 + 0.03), mh * 0.5, -mirrorDepth - 0.002],
+        mirrorPlaneMat,
+        0.22,
+      ),
+    );
+    doorGroup.add(mg);
+    registerPart(`mirror_${side}`, mg, 1.8, [piv[0] + s * mw * 0.5, beltY + mh * 0.5, zMirror - mirrorDepth * 0.5], true);
 
     chassisGroup.add(doorGroup);
-    registerPart(`door_${side}`, doorGroup, 24.2, [s * xOut, (ySill + roofY) * 0.5, (zFDoorFrontBot + zFDoorRearBot) * 0.5], true);
+    registerPart(`door_${side}`, doorGroup, 22.5, [s * xOut, (ySill + roofY) * 0.5, doorMidZ], true);
     joints.push(
       {
-        nodeName: `door_${side}`, connectedNodeName: 'Chassis',
-        role: s > 0 ? 'door_fl' : 'door_fr', kind: 'revolute', axis: [0, 1, 0],
-        limits: s > 0 ? [-1.18, 0] : [0, 1.18], stiffness: 65, damping: 14, massKg: 24.2, breakawayImpulseNs: 2400,
+        nodeName: `door_${side}`,
+        connectedNodeName: 'Chassis',
+        role: s > 0 ? 'door_fl' : 'door_fr',
+        kind: 'revolute',
+        axis: [0, 1, 0],
+        limits: s > 0 ? [-1.18, 0] : [0, 1.18],
+        stiffness: 65,
+        damping: 14,
+        massKg: 22.5,
+        breakawayImpulseNs: 2400,
       },
       {
-        nodeName: `mirror_${side}`, connectedNodeName: 'Chassis',
-        role: 'mirror', kind: 'fixed', axis: [0, 1, 0],
-        limits: [0, 0], stiffness: 0, damping: 0, massKg: 1.8, breakawayImpulseNs: 180,
+        nodeName: `mirror_${side}`,
+        connectedNodeName: doorGroup.name,
+        role: 'mirror',
+        kind: 'fixed',
+        axis: [0, 1, 0],
+        limits: [0, 0],
+        stiffness: 0,
+        damping: 0,
+        massKg: 1.8,
+        breakawayImpulseNs: 180,
       },
     );
+
+    const glassMesh = makeDoorVerticalGlass(`door_glass_${side}`, glassId, doorId, s, piv);
     if (glassMesh) {
-      attachRollDownWindow(
-        doorGroup,
-        side,
-        glassMesh,
-        [s * xOut, (beltY + roofY) * 0.5, (zFDoorFrontBot + zFDoorRearBot) * 0.5],
-        2,
-      );
+      attachRollDownWindow(doorGroup, side, glassMesh, [s * xOut, (beltY + roofY) * 0.5, doorMidZ], 2);
     }
   }
 
-  if (hasRearRevoluteDoors) {
-    const rDoorSpecL = buildDoorWindowFrameQuadsL(zRDoorFrontBot, zRDoorFrontTop, zRDoorRearBot, zRDoorRearTop);
+  // Rear Revolute Doors (`pickup-ext` 4D, `car-4door-trunk`, `suv-4door`)
+  if (hasRearRevoluteDoors && planes.zRearDoorRear !== undefined) {
     const doorRearMat = mat('door_rear');
+    const zRearDoorFront = planes.zDoorRear - DOOR_SHUT_LINE_M * 0.5;
+    const zRearDoorBack = planes.zRearDoorRear;
+    const rSpanZ = Math.max(0.28, zRearDoorFront - zRearDoorBack);
+    const rMidZ = (zRearDoorFront + zRearDoorBack) * 0.5;
     for (const s of [1, -1] as const) {
       const side = s > 0 ? 'rl' : 'rr';
-      const piv: Vec3 = [s * xOut, ySill, zRDoorFrontBot];
-      const facesWorld = s > 0 ? rDoorSpecL.doorFaces : mirrorFacesX(rDoorSpecL.doorFaces);
+      const doorId = s > 0 ? 'door_rl' : 'door_rr';
+      const glassId = s > 0 ? 'glass_door_rl' : 'glass_door_rr';
+      const piv: Vec3 = [s * xOut, ySill, zRearDoorFront];
       const doorGroup = new THREE.Group();
       doorGroup.name = `door_${side}`;
       doorGroup.position.set(piv[0], piv[1], piv[2]);
-      addSharedShell(doorGroup, `door_panel_${side}`, facesWorld, wallT, doorRearMat, piv);
-      let glassMesh: THREE.Mesh | null = null;
-      if (rDoorSpecL.glassFace) {
-        const glassParts = partitionDoorGlassVertical(offsetFaceInward(rDoorSpecL.glassFace, glassChannelInset));
-        if (glassParts.fixed) {
-          const fixedWorld = s > 0 ? glassParts.fixed : mirrorFacesX([glassParts.fixed])[0];
-          const fixedGlass = buildQuadShellMesh(`door_quarter_glass_${side}`, translateFaces([fixedWorld], piv), glassT, glassMat, 'glass');
-          doorGroup.add(fixedGlass);
-          registerPart(`door_quarter_glass_${side}`, fixedGlass, 1, [s * xOut, (beltY + roofY) * 0.5, (zRDoorFrontBot + zRDoorRearBot) * 0.5]);
-        }
-        const movingWorld = s > 0 ? glassParts.moving : mirrorFacesX([glassParts.moving])[0];
-        glassMesh = buildQuadShellMesh(`door_glass_${side}`, translateFaces([movingWorld], piv), glassT, glassMat, 'glass');
-        attachInnerWindowPocket(doorGroup, s, side, glassParts.verticalX, zRDoorRearBot, zRDoorFrontBot, piv);
-      }
+
+      const panelMesh = buildHullPanelMesh(`door_panel_${side}`, doorId, doorRearMat, piv);
+      if (panelMesh) doorGroup.add(panelMesh);
+      doorGroup.add(
+        boxMesh(
+          `door_rub_${side}`,
+          [0.014, 0.038, Math.max(0.2, rSpanZ - 0.06)],
+          [s * (xOutAt(rMidZ, rubY) + 0.005) - piv[0], rubY - piv[1], rMidZ - piv[2]],
+          trimMat,
+        ),
+      );
       const handle = boxMesh(
-        `door_handle_${side}`, [0.022, 0.044, 0.12],
-        [s * 0.018, beltY - 0.02 - piv[1], zRDoorRearBot + 0.08 - piv[2]], trimMat,
+        `door_handle_${side}`,
+        [0.022, 0.044, 0.12],
+        [s * 0.018, beltY - 0.045 - piv[1], zRearDoorBack + 0.10 - piv[2]],
+        trimMat,
       );
       handle.add(makeEmpty(`IK_DoorHandle_${side.toUpperCase()}`, [s > 0 ? 0.052 : -0.052, 0, 0]));
       doorGroup.add(handle);
+
       chassisGroup.add(doorGroup);
-      registerPart(`door_${side}`, doorGroup, 19.5, [s * xOut, (ySill + roofY) * 0.5, (zRDoorFrontBot + zRDoorRearBot) * 0.5], true);
+      registerPart(`door_${side}`, doorGroup, 19.5, [s * xOut, (ySill + roofY) * 0.5, rMidZ], true);
       joints.push({
-        nodeName: `door_${side}`, connectedNodeName: 'Chassis',
-        role: s > 0 ? 'door_rl' : 'door_rr', kind: 'revolute', axis: [0, 1, 0],
-        limits: s > 0 ? [-1.18, 0] : [0, 1.18], stiffness: 65, damping: 14, massKg: 19.5, breakawayImpulseNs: 2400,
+        nodeName: `door_${side}`,
+        connectedNodeName: 'Chassis',
+        role: s > 0 ? 'door_rl' : 'door_rr',
+        kind: 'revolute',
+        axis: [0, 1, 0],
+        limits: s > 0 ? [-1.18, 0] : [0, 1.18],
+        stiffness: 65,
+        damping: 14,
+        massKg: 19.5,
+        breakawayImpulseNs: 2400,
       });
+
+      const glassMesh = makeDoorVerticalGlass(`door_glass_${side}`, glassId, doorId, s, piv);
       if (glassMesh) {
-        attachRollDownWindow(
-          doorGroup,
-          side,
-          glassMesh,
-          [s * xOut, (beltY + roofY) * 0.5, (zRDoorFrontBot + zRDoorRearBot) * 0.5],
-          2,
-        );
+        attachRollDownWindow(doorGroup, side, glassMesh, [s * xOut, (beltY + roofY) * 0.5, rMidZ], 2);
       }
     }
-  } else if (hasLiftgate) {
-    const slideSpecL = buildDoorWindowFrameQuadsL(zRDoorFrontBot, zRDoorFrontTop, zRDoorRearBot, zRDoorRearTop);
+  } else if (isMinivan && planes.zRearDoorRear !== undefined) {
+    // Minivan 2-stage sliding doors: `slide_carrier_l/r` outboard pop-out (0..0.09 m), then `door_slide_l/r` rearward slide!
     const doorSlideMat = mat('door_slide');
-    const slideTravel = r3(Math.max(0.55, (zRDoorFrontBot - zRDoorRearBot) * 0.88));
+    const zSlideFront = planes.zDoorRear - DOOR_SHUT_LINE_M * 0.5;
+    const zSlideBack = planes.zRearDoorRear;
+    const slideSpanZ = Math.max(0.42, zSlideFront - zSlideBack);
+    const slideMidZ = (zSlideFront + zSlideBack) * 0.5;
+    const slideTravel = r3(Math.max(0.55, slideSpanZ * 0.88));
     for (const s of [1, -1] as const) {
       const side = s > 0 ? 'l' : 'r';
+      const doorId = s > 0 ? 'door_rl' : 'door_rr';
+      const glassId = s > 0 ? 'glass_door_rl' : 'glass_door_rr';
       const carrierName = `slide_carrier_${side}`;
       const slideName = `door_slide_${side}`;
-      const carrierPiv: Vec3 = [s * xOut, (ySill + beltY) * 0.5, zRDoorRearBot];
+      const carrierPiv: Vec3 = [s * xOut, (ySill + beltY) * 0.5, zSlideBack];
+
       const carrierGroup = new THREE.Group();
       carrierGroup.name = carrierName;
       carrierGroup.position.set(carrierPiv[0], carrierPiv[1], carrierPiv[2]);
@@ -2523,11 +1846,21 @@ export function buildProceduralVehicle(
 
       const doorGroup = new THREE.Group();
       doorGroup.name = slideName;
-      const facesWorld = s > 0 ? slideSpecL.doorFaces : mirrorFacesX(slideSpecL.doorFaces);
-      addSharedShell(doorGroup, `door_slide_panel_${side}`, facesWorld, wallT, doorSlideMat, carrierPiv);
+      const panelMesh = buildHullPanelMesh(`door_slide_panel_${side}`, doorId, doorSlideMat, carrierPiv);
+      if (panelMesh) doorGroup.add(panelMesh);
+      doorGroup.add(
+        boxMesh(
+          `door_rub_slide_${side}`,
+          [0.014, 0.038, Math.max(0.24, slideSpanZ - 0.06)],
+          [s * (xOutAt(slideMidZ, rubY) + 0.005) - carrierPiv[0], rubY - carrierPiv[1], slideMidZ - carrierPiv[2]],
+          trimMat,
+        ),
+      );
       const handle = boxMesh(
-        `door_handle_slide_${side}`, [0.022, 0.044, 0.12],
-        [s * 0.018, beltY - 0.02 - carrierPiv[1], zRDoorFrontBot - 0.08 - carrierPiv[2]], trimMat,
+        `door_handle_slide_${side}`,
+        [0.022, 0.044, 0.12],
+        [s * 0.018, beltY - 0.045 - carrierPiv[1], zSlideFront - 0.10 - carrierPiv[2]],
+        trimMat,
       );
       handle.add(makeEmpty(`IK_DoorHandle_SLIDE_${side.toUpperCase()}`, [s > 0 ? 0.052 : -0.052, 0, 0]));
       doorGroup.add(handle);
@@ -2535,182 +1868,200 @@ export function buildProceduralVehicle(
       chassisGroup.add(carrierGroup);
 
       registerPart(carrierName, carrierGroup, 3, carrierPiv, true);
-      registerPart(slideName, doorGroup, 24, [s * xOut, (ySill + roofY) * 0.5, (zRDoorFrontBot + zRDoorRearBot) * 0.5], true);
+      registerPart(slideName, doorGroup, 24, [s * xOut, (ySill + roofY) * 0.5, slideMidZ], true);
       joints.push(
         {
-          nodeName: carrierName, connectedNodeName: 'Chassis',
-          role: 'static_part', kind: 'prismatic', axis: [s, 0, 0],
-          limits: [0, 0.09], stiffness: 90, damping: 18, massKg: 3, breakawayImpulseNs: 2200,
+          nodeName: carrierName,
+          connectedNodeName: 'Chassis',
+          role: 'static_part',
+          kind: 'prismatic',
+          axis: [s, 0, 0],
+          limits: [0, 0.09],
+          stiffness: 90,
+          damping: 18,
+          massKg: 3,
+          breakawayImpulseNs: 2200,
         },
         {
-          nodeName: slideName, connectedNodeName: carrierName,
-          role: s > 0 ? 'door_slide_l' : 'door_slide_r', kind: 'prismatic', axis: [0, 0, -1],
-          limits: [0, slideTravel], stiffness: 65, damping: 14, massKg: 24, breakawayImpulseNs: 2400,
+          nodeName: slideName,
+          connectedNodeName: carrierName,
+          role: s > 0 ? 'door_slide_l' : 'door_slide_r',
+          kind: 'prismatic',
+          axis: [0, 0, -1],
+          limits: [0, slideTravel],
+          stiffness: 65,
+          damping: 14,
+          massKg: 24,
+          breakawayImpulseNs: 2400,
         },
       );
-      if (slideSpecL.glassFace) {
-        const glassParts = partitionDoorGlassVertical(offsetFaceInward(slideSpecL.glassFace, glassChannelInset));
-        const movingWorld = s > 0 ? glassParts.moving : mirrorFacesX([glassParts.moving])[0];
-        const glassMesh = buildQuadShellMesh(`door_slide_glass_${side}`, translateFaces([movingWorld], carrierPiv), glassT, glassMat, 'glass');
-        attachInnerWindowPocket(doorGroup, s, `slide_${side}`, glassParts.verticalX, zRDoorRearBot, zRDoorFrontBot, carrierPiv);
-        attachRollDownWindow(
-          doorGroup,
-          `slide_${side}`,
-          glassMesh,
-          [s * xOut, (beltY + roofY) * 0.5, (zRDoorFrontBot + zRDoorRearBot) * 0.5],
-          2,
-        );
+
+      const glassMesh = makeDoorVerticalGlass(`door_slide_glass_${side}`, glassId, doorId, s, carrierPiv);
+      if (glassMesh) {
+        attachRollDownWindow(doorGroup, `slide_${side}`, glassMesh, [s * xOut, (beltY + roofY) * 0.5, slideMidZ], 2);
       }
     }
   }
 
   // ============================================================================
-  // 5. REAR QUARTERS / PICKUP BED / TAILGATE / VAN LIFTGATE / TRUNK + INTERIOR
+  // 4. REAR QUARTERS / PICKUP BED + ORANGE TUB / TAILGATE / TRUNK / LIFTGATE
   // ============================================================================
-  const rearQuarterFrontZ = zCabBack;
-  const xTailSill = xOutAt(zRear, ySill);
-  const bedInnerSideFacesL: ShellFace[] =
-    isPickup && zCabBack > zRear + 1e-4
-      ? buildSideSkinShapeFacesWithArches(
-          zRear,
-          rearQuarterFrontZ,
-          () => bedFloorY,
-          yBeltAtRearClip,
-          (z) => xSeamAt(z),
-          allArches,
-          zRear,
-          zFront,
-          [zCabBack],
-          zRearTop,
-        ).map((f): ShellFace => (f.length === 3 ? [f[0], f[2], f[1]] : [f[0], f[3], f[2], f[1]]))
-      : [];
-  const rearQuarterFacesL: ShellFace[] = [
-    ...buildSideSkinShapeFacesWithArches(
-      zRear,
-      rearQuarterFrontZ,
-      () => ySill,
-      yBeltAtRearClip,
-      xOutAt,
-      allArches,
-      zRear,
-      zFront,
-      zCabBack > zRear + 1e-4 ? [zCabBack] : [],
-      zRearTop,
-    ),
-    ...bedInnerSideFacesL,
-    ...(zCabBack > zRear + 1e-4
-      ? ([
-          [
-            [xTailOut, yRearBelt, zRearTop],
-            [xSeamRear, yRearBelt, zRearTop],
-            [xSeam, beltY, rearQuarterFrontZ],
-            [xOut, beltY, rearQuarterFrontZ],
-          ],
-          [
-            [xTailSill, ySill, zRear],
-            [xSeamRear, ySill, zRear],
-            [xSeamRear, yRearBelt, zRearTop],
-            [xTailOut, yRearBelt, zRearTop],
-          ],
-        ] as ShellFace[])
-      : []),
-  ];
-  const shellName = isPickup ? 'truckbed' : 'rear_quarters';
-  const bedQuarterMat = mat('bed_quarter');
-  const uShell = new THREE.Group();
-  uShell.name = shellName;
-  addMirroredShellPair(uShell, `${shellName}_side_l`, `${shellName}_side_r`, rearQuarterFacesL, wallT, bedQuarterMat);
-  chassisGroup.add(uShell);
-  registerPart(shellName, uShell, r3(spec.baseMassKg * 0.11), [0, (ySill + beltY) * 0.5, (rearQuarterFrontZ + zRear) * 0.5]);
-
-  const tailgateT = wallT;
-  const zBedRearInner = zRear + tailgateT;
-  const zBedFrontInner = zCabBack;
-  const rearMidZ = (zBedFrontInner + zBedRearInner) * 0.5;
-
+  const rearMidZ = (planes.zCabBack + planes.zRear) * 0.5;
   if (isPickup) {
-    const tgPiv: Vec3 = [0, ySill, zRear];
-    const tgFacesW: ShellFace[] = [[
-      [xSeamRear, ySill, zRear],
-      [-xSeamRear, ySill, zRear],
-      [-xSeamRear, yRearBelt, zRearTop],
-      [xSeamRear, yRearBelt, zRearTop],
-    ]];
+    const bedMat = mat('bed_quarter');
+    const truckbed = new THREE.Group();
+    truckbed.name = 'truckbed';
+    for (const s of [1, -1] as const) {
+      const name = s > 0 ? 'truckbed_side_l' : 'truckbed_side_r';
+      const panelId = s > 0 ? 'bed_l' : 'bed_r';
+      const mesh = buildHullPanelMesh(name, panelId, bedMat);
+      if (mesh) {
+        truckbed.add(mesh);
+        partsByName.set(name, mesh);
+      }
+      const bedSpanZ = Math.max(0.24, planes.zCabBack - planes.zTailCorner - 0.08);
+      const bedRubZ = (planes.zCabBack + planes.zTailCorner) * 0.5;
+      truckbed.add(
+        boxMesh(
+          `bed_rub_${s > 0 ? 'l' : 'r'}`,
+          [0.014, 0.036, Math.min(bedSpanZ, Math.max(0.2, planes.zCabBack - (axlesZ[axlesZ.length - 1] + wheelR + 0.08)))],
+          [s * (xOutAt(bedRubZ, rubY) + 0.005), rubY, (planes.zCabBack + axlesZ[axlesZ.length - 1] + wheelR + 0.06) * 0.5],
+          trimMat,
+        ),
+      );
+    }
+    chassisGroup.add(truckbed);
+    registerPart('truckbed', truckbed, r3(spec.baseMassKg * 0.11), [0, (ySill + beltY) * 0.5, rearMidZ]);
+
+    const cornerMat = mat('grille');
+    for (const s of [1, -1] as const) {
+      const name = s > 0 ? 'lime_corner_l' : 'lime_corner_r';
+      const panelId = s > 0 ? 'tail_corner_l' : 'tail_corner_r';
+      const corner = buildHullPanelMesh(name, panelId, cornerMat);
+      if (corner) {
+        chassisGroup.add(corner);
+        registerPart(name, corner, 3, [s * xTailOut, (ySill + yRearBelt) * 0.5, planes.zRear + 0.05]);
+      }
+    }
+
+    const tubGroup = buildIndexedBedTubMesh(indexedHull, mat('bed_inner'));
+    chassisGroup.add(tubGroup);
+    registerPart('bed_tub', tubGroup, 18, [0, frame.bedFloorY, (planes.zCabBack + frame.zRearTop) * 0.5]);
+
+    const tgPiv: Vec3 = [0, ySill, planes.zRear];
     const tgGroup = new THREE.Group();
     tgGroup.name = 'tailgate';
     tgGroup.position.set(tgPiv[0], tgPiv[1], tgPiv[2]);
-    addSharedShell(tgGroup, 'tailgate_panel', tgFacesW, tailgateT, mat('tailgate'), tgPiv);
+    const tgMesh = buildHullPanelMesh('tailgate_panel', 'tailgate', mat('tailgate'), tgPiv);
+    if (tgMesh) tgGroup.add(tgMesh);
     tgGroup.add(
-      buildFilletedPlateMesh('tailgate_latch', [0.18, 0.036, 0.016], [0, yRearBelt - 0.075 - tgPiv[1], zRearTop - zRear - 0.008], trimMat, 0.28),
+      buildFilletedPlateMesh(
+        'tailgate_latch',
+        [0.18, 0.036, 0.016],
+        [0, yRearBelt - 0.075 - tgPiv[1], zRearTop - tgPiv[2] - 0.008],
+        trimMat,
+        0.28,
+      ),
     );
     chassisGroup.add(tgGroup);
-    registerPart('tailgate', tgGroup, 20, [0, (ySill + yRearBelt) * 0.5, zRear], true);
+    registerPart('tailgate', tgGroup, 20, [0, (ySill + yRearBelt) * 0.5, planes.zRear], true);
     joints.push({
-      nodeName: 'tailgate', connectedNodeName: 'Chassis', role: 'tailgate',
-      kind: 'revolute', axis: [1, 0, 0],
-      limits: [-1.57, 0], stiffness: 55, damping: 10, massKg: 20, breakawayImpulseNs: 2200,
-    });
-  } else if (hasLiftgate) {
-    const liftgatePiv: Vec3 = [0, roofY, zRoofRear];
-    const liftgateLowerFaces: ShellFace[] = [
-      [
-        [xSeamRear, ySill, zRear],
-        [-xSeamRear, ySill, zRear],
-        [-xSeamRear, yRearBelt, zRearTop],
-        [xSeamRear, yRearBelt, zRearTop],
-      ],
-      [
-        [xSeamRear, yRearBelt, zRearTop],
-        [-xSeamRear, yRearBelt, zRearTop],
-        [-xSeam, beltY, zCabBack],
-        [xSeam, beltY, zCabBack],
-      ],
-    ];
-    const liftgateGroup = new THREE.Group();
-    liftgateGroup.name = 'liftgate';
-    liftgateGroup.position.set(liftgatePiv[0], liftgatePiv[1], liftgatePiv[2]);
-    addSharedShell(liftgateGroup, 'liftgate_panel', [...rwSpec.frameFaces, ...liftgateLowerFaces], wallT, mat('trunk'), liftgatePiv);
-    const lgGlassLocal = translateFaces([offsetFaceInward(rwSpec.glassFace, glassChannelInset)], liftgatePiv);
-    liftgateGroup.add(buildQuadShellMesh('liftgate_glass', lgGlassLocal, glassT, glassMat, 'glass'));
-    liftgateGroup.add(
-      buildFilletedPlateMesh('liftgate_latch', [0.22, 0.036, 0.018], [0, yRearBelt - 0.06 - liftgatePiv[1], zRearTop - liftgatePiv[2] - 0.008], trimMat, 0.28),
-    );
-    chassisGroup.add(liftgateGroup);
-    registerPart('liftgate', liftgateGroup, 26, [0, (ySill + roofY) * 0.5, (zRear + zRoofRear) * 0.5], true);
-    joints.push({
-      nodeName: 'liftgate', connectedNodeName: 'Chassis', role: 'trunk',
-      kind: 'revolute', axis: [1, 0, 0],
-      limits: [0, 1.38], stiffness: 55, damping: 10, massKg: 26, breakawayImpulseNs: 2400,
+      nodeName: 'tailgate',
+      connectedNodeName: 'Chassis',
+      role: 'tailgate',
+      kind: 'revolute',
+      axis: [1, 0, 0],
+      limits: [-1.57, 0],
+      stiffness: 55,
+      damping: 10,
+      massKg: 20,
+      breakawayImpulseNs: 2200,
     });
   } else {
-    const trunkPiv: Vec3 = [0, beltY, zCabBack];
-    const trunkFaces: ShellFace[] = [
-      [
-        [-xSeam, beltY, zCabBack],
-        [xSeam, beltY, zCabBack],
-        [xSeamRear, yRearBelt, zRearTop],
-        [-xSeamRear, yRearBelt, zRearTop],
-      ],
-      [
-        [xSeamRear, ySill, zRear],
-        [-xSeamRear, ySill, zRear],
-        [-xSeamRear, yRearBelt, zRearTop],
-        [xSeamRear, yRearBelt, zRearTop],
-      ],
-    ];
-    const trunkGroup = new THREE.Group();
-    trunkGroup.name = 'trunk';
-    trunkGroup.position.set(trunkPiv[0], trunkPiv[1], trunkPiv[2]);
-    addSharedShell(trunkGroup, 'trunk_lid', trunkFaces, wallT, mat('trunk'), trunkPiv);
-    chassisGroup.add(trunkGroup);
-    registerPart('trunk', trunkGroup, 18, [0, (beltY + yRearBelt) * 0.5, rearMidZ], true);
-    joints.push({
-      nodeName: 'trunk', connectedNodeName: 'Chassis', role: 'trunk',
-      kind: 'revolute', axis: [1, 0, 0],
-      limits: [0, 1.05], stiffness: 55, damping: 10, massKg: 18, breakawayImpulseNs: 2200,
-    });
-  }
-  flushSharedShells();
+    const rqMat = mat(isMinivan ? 'cab_back' : 'bed_quarter');
+    const uShell = new THREE.Group();
+    uShell.name = 'rear_quarters';
+    for (const s of [1, -1] as const) {
+      const name = s > 0 ? 'rear_quarters_side_l' : 'rear_quarters_side_r';
+      const panelId = s > 0 ? 'rear_quarter_l' : 'rear_quarter_r';
+      const mesh = buildHullPanelMesh(name, panelId, rqMat);
+      if (mesh) {
+        uShell.add(mesh);
+        partsByName.set(name, mesh);
+      }
+    }
+    chassisGroup.add(uShell);
+    registerPart('rear_quarters', uShell, r3(spec.baseMassKg * 0.11), [0, (ySill + beltY) * 0.5, rearMidZ]);
+
+    if (!hasLiftgate) {
+      const cornerMat = mat('bed_quarter');
+      for (const s of [1, -1] as const) {
+        const name = s > 0 ? 'lime_corner_l' : 'lime_corner_r';
+        const panelId = s > 0 ? 'tail_corner_l' : 'tail_corner_r';
+        const corner = buildHullPanelMesh(name, panelId, cornerMat);
+        if (corner) {
+          chassisGroup.add(corner);
+          registerPart(name, corner, 2.5, [s * xTailOut, (ySill + yRearBelt) * 0.5, planes.zRear + 0.05]);
+        }
+      }
+    }
+
+    if (hasLiftgate) {
+      const liftgatePiv: Vec3 = [0, roofY, zRoofRear];
+      const liftgateGroup = new THREE.Group();
+      liftgateGroup.name = 'liftgate';
+      liftgateGroup.position.set(liftgatePiv[0], liftgatePiv[1], liftgatePiv[2]);
+      const lgPanel = buildHullPanelMesh('liftgate_panel', 'liftgate', mat('trunk'), liftgatePiv);
+      if (lgPanel) liftgateGroup.add(lgPanel);
+      const lgGlass = buildInsetHullGlassMesh('liftgate_glass', 'backlight', liftgatePiv);
+      if (lgGlass) liftgateGroup.add(lgGlass);
+      liftgateGroup.add(
+        buildFilletedPlateMesh(
+          'liftgate_latch',
+          [0.22, 0.036, 0.018],
+          [0, yRearBelt - 0.06 - liftgatePiv[1], zRearTop - liftgatePiv[2] - 0.008],
+          trimMat,
+          0.28,
+        ),
+      );
+      chassisGroup.add(liftgateGroup);
+      registerPart('liftgate', liftgateGroup, 26, [0, (ySill + roofY) * 0.5, (planes.zRear + zRoofRear) * 0.5], true);
+      joints.push({
+        nodeName: 'liftgate',
+        connectedNodeName: 'Chassis',
+        role: 'trunk',
+        kind: 'revolute',
+        axis: [1, 0, 0],
+        limits: [0, 1.38],
+        stiffness: 55,
+        damping: 10,
+        massKg: 26,
+        breakawayImpulseNs: 2400,
+      });
+    } else {
+      const trunkPiv: Vec3 = [0, beltY, planes.zCabBack];
+      const trunkGroup = new THREE.Group();
+      trunkGroup.name = 'trunk';
+      trunkGroup.position.set(trunkPiv[0], trunkPiv[1], trunkPiv[2]);
+      const trunkLid = buildHullPanelMesh('trunk_lid', 'trunk', mat('trunk'), trunkPiv);
+      if (trunkLid) trunkGroup.add(trunkLid);
+      const rearPanel = buildHullPanelMesh('trunk_rear_cap', 'tailgate', mat('trunk'), trunkPiv);
+      if (rearPanel) trunkGroup.add(rearPanel);
+      chassisGroup.add(trunkGroup);
+      registerPart('trunk', trunkGroup, 18, [0, (beltY + yRearBelt) * 0.5, rearMidZ], true);
+      joints.push({
+        nodeName: 'trunk',
+        connectedNodeName: 'Chassis',
+        role: 'trunk',
+        kind: 'revolute',
+        axis: [1, 0, 0],
+        limits: [0, 1.05],
+        stiffness: 55,
+        damping: 10,
+        massKg: 18,
+        breakawayImpulseNs: 2200,
+      });
+    }
   }
 
   const xRearBumpBot = xOutAt(zRear, yRearBumpBot);

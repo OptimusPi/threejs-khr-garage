@@ -26,6 +26,26 @@ import type { HighPolyGuideBvh } from '../engine/bvhSurfaceSnap';
 import type { TraceShellState } from '../engine/shellTracer';
 import { applyHiddenPartNames, nextHiddenPartNames } from '../engine/partVisibility';
 import {
+  applyXrayToRig,
+  clearJointScrub,
+  dirtyBuildRef,
+  doorsTargetRef,
+  ensureLiveRigReady,
+  flippedRef,
+  hiddenPartsRef,
+  liveBasePosMapRef,
+  liveLoadoutRef,
+  liveRigRef,
+  partOffsetsRef,
+  perJointProgressMapRef,
+  perJointTargetMapRef,
+  steerSweepRef,
+  syncBuildRigInPlace,
+  throttlePulseRef,
+  windowsTargetRef,
+  xrayRef,
+} from '../engine/garageLiveState';
+import {
   BuildPartMenuUikit,
   closeBuildPartMenuSignal,
   openBuildPartMenuSignal,
@@ -58,7 +78,9 @@ export interface GarageSceneProps {
   worldId?: TestWorldId;
   fireSlugNonce?: number; resetPadNonce?: number; testTelemetryRef: React.RefObject<HTMLSpanElement | null>;
   selectedPartName: string | null; onSelectPart: (name: string | null) => void;
-  onToggleDoors: () => void; onPartOffsetCommit: (partName: string, offset: [number, number, number]) => void;
+  onToggleDoors: () => void;
+  onPartOffsetCommit: (partName: string, offset: [number, number, number]) => void;
+  onResetPartOffset?: (partName: string) => void;
   paintTool: PaintToolMode;
   brushThrough: boolean;
   activePaintPartId: number;
@@ -71,15 +93,12 @@ export interface GarageSceneProps {
 }
 
 const _tmpVec = new THREE.Vector3(), _tmpNormal = new THREE.Vector3(), _invMat = new THREE.Matrix4();
-const INTERNAL_NAMES = new Set([
-  'engine', 'radiator', 'gearbox', 'fuel_tank', 'dashboard', 'steering_wheel', 'shifter', 'pedals',
-  'seat_fl', 'seat_fr', 'seat_bench', 'seat_rear_bench', 'chassis_floorplate',
-]);
+const _flipBox = new THREE.Box3();
+const _dampScalar = { v: 0 };
 
 interface InnerProps extends GarageSceneProps {
   cameraRef: React.RefObject<THREE.Camera | null>;
   snapViewRequest: { view: PaintSnapView; nonce: number } | null;
-  hiddenParts: ReadonlySet<string>;
   onOpenBuildPartMenu: (partName: string, worldPos: [number, number, number]) => void;
 }
 
@@ -90,14 +109,20 @@ const SceneInner: React.FC<InnerProps> = ({
   fireSlugNonce = 0, resetPadNonce = 0, testTelemetryRef, selectedPartName, onSelectPart,
   onToggleDoors, onPartOffsetCommit, paintTool, brushThrough, activePaintPartId, brushRadiusM,
   onPickPaintPartId, onPaintMutated, traceGuide, traceState, onTraceDot, evoProps, cameraRef, snapViewRequest,
-  hiddenParts, onOpenBuildPartMenu,
+  onOpenBuildPartMenu,
 }) => {
   const { camera, controls, size } = useThree();
   cameraRef.current = camera;
   const orbit = controls as OrbitControlsImpl | null;
   const doorProgress = useRef(0), windowProgress = useRef(0), wheelSpin = useRef(0), steerPhase = useRef(0), paintingRef = useRef(false);
+  const flipGroupRef = useRef<THREE.Group | null>(null);
+  const sceneRigHostRef = useRef<THREE.Group | null>(null);
+  const gridGroupRef = useRef<THREE.Group | null>(null);
+  const flipRollRef = useRef(0);
+  const flipYCurRef = useRef(0);
+  const flipYTargetRef = useRef(0);
+  const appliedXrayRef = useRef<boolean | null>(null);
   const mutatedRafRef = useRef<number | null>(null);
-  const basePosMapRef = useRef<Map<string, THREE.Vector3>>(new Map());
   const previewBasePosRef = useRef<Map<string, THREE.Vector3>>(new Map());
   const hoveredPartRef = useRef<string | null>(null);
   const hoverLoopRef = useRef<THREE.LineLoop | null>(null);
@@ -187,18 +212,53 @@ const SceneInner: React.FC<InnerProps> = ({
     };
   }, [orbit]);
 
+  // Sync discrete React toggle props into mutable live refs read directly inside `useFrame`.
+  const prevDoorsOpenRef = useRef(doorsOpen);
+  const prevWindowsOpenRef = useRef(windowsOpen);
   useEffect(() => {
-    const map = new Map<string, THREE.Vector3>();
-    for (const [name, obj] of rig.partsByName) map.set(name, obj.position.clone());
-    basePosMapRef.current = map;
-  }, [rig]);
-
+    doorsTargetRef.current = doorsOpen ? 1 : 0;
+    if (prevDoorsOpenRef.current !== doorsOpen) {
+      prevDoorsOpenRef.current = doorsOpen;
+      clearJointScrub();
+    }
+  }, [doorsOpen]);
   useEffect(() => {
-    applyHiddenPartNames(rig, hiddenParts);
-  }, [rig, hiddenParts]);
+    windowsTargetRef.current = windowsOpen ? 1 : 0;
+    if (prevWindowsOpenRef.current !== windowsOpen) {
+      prevWindowsOpenRef.current = windowsOpen;
+      clearJointScrub();
+    }
+  }, [windowsOpen]);
+  useEffect(() => {
+    xrayRef.current = xray;
+  }, [xray]);
+  useEffect(() => {
+    flippedRef.current = flipped;
+    const active = liveRigRef.current ?? rig;
+    flipYTargetRef.current = flipped ? computeCenteredFlipY(_flipBox.setFromObject(active.root)) : 0;
+  }, [flipped, rig]);
+  useEffect(() => {
+    steerSweepRef.current = steerSweep;
+  }, [steerSweep]);
+  useEffect(() => {
+    throttlePulseRef.current = throttlePulse;
+  }, [throttlePulse]);
 
-  const rigRef = useRef(rig);
-  rigRef.current = rig;
+  // Mount persistent Build rig inside `sceneRigHostRef` whenever entering Build mode.
+  useEffect(() => {
+    if (mode !== 'build') return;
+    const host = sceneRigHostRef.current;
+    if (!host) return;
+    const active = ensureLiveRigReady(host);
+    applyHiddenPartNames(active, hiddenPartsRef.current);
+    applyXrayToRig(active, xrayRef.current);
+    appliedXrayRef.current = xrayRef.current;
+    flipYTargetRef.current = flippedRef.current ? computeCenteredFlipY(_flipBox.setFromObject(active.root)) : 0;
+    if (gridGroupRef.current) {
+      gridGroupRef.current.position.y = wheelContactPlaneY(active.wheels) + 0.001;
+    }
+  }, [mode, rig]);
+
   const sizeRef = useRef(size);
   sizeRef.current = size;
 
@@ -206,8 +266,9 @@ const SceneInner: React.FC<InnerProps> = ({
     if (mode === 'test' || mode === 'evolve' || !(camera instanceof THREE.PerspectiveCamera)) return;
     const { width, height } = sizeRef.current;
     if (width <= 0 || height <= 0) return;
+    const activeRoot = (liveRigRef.current ?? rig).root;
     const fit = computePerspectiveCameraFit(
-      new THREE.Box3().setFromObject(rigRef.current.root),
+      new THREE.Box3().setFromObject(activeRoot),
       width / height,
       camera.fov,
       [0.88, 0.46, 1]
@@ -220,20 +281,6 @@ const SceneInner: React.FC<InnerProps> = ({
       camera.lookAt(new THREE.Vector3(...fit.target));
     }
   }, [camera, orbit, mode, archetype]);
-
-  useEffect(() => {
-    if (mode !== 'build') return;
-    rig.root.traverse((obj) => {
-      if (!(obj instanceof THREE.Mesh)) return;
-      const mat = obj.material as THREE.MeshStandardMaterial;
-      if (!mat || mat.name === 'Mat_Glass' || mat.name === 'Mat_MirrorPlane') return;
-      let isInternal = false;
-      for (let cur: THREE.Object3D | null = obj; cur; cur = cur.parent) {
-        if (INTERNAL_NAMES.has(cur.name) || cur.name.startsWith('wheel_')) { isInternal = true; break; }
-      }
-      if (!isInternal) { mat.transparent = xray; mat.opacity = xray ? 0.22 : 1.0; mat.depthWrite = !xray; mat.needsUpdate = true; }
-    });
-  }, [mode, rig, xray]);
 
   useFrame((_, rawDt) => {
     const dt = Math.min(rawDt, 0.05);
@@ -252,32 +299,82 @@ const SceneInner: React.FC<InnerProps> = ({
       return;
     }
     if (mode !== 'build') return;
-    damp(doorProgress, 'current', doorsOpen ? 1 : 0, 0.14, rawDt);
-    damp(windowProgress, 'current', windowsOpen ? 1 : 0, 0.14, rawDt);
-    if (steerSweep) steerPhase.current += dt * 2.4;
-    animateRigJoints(rig, basePosMapRef.current, doorProgress.current, windowProgress.current);
 
-    const steerAngle = steerSweep ? Math.sin(steerPhase.current) * 0.45 : 0;
-    const steerWheel = rig.partsByName.get('steering_wheel');
+    const host = sceneRigHostRef.current;
+    if (dirtyBuildRef.current || !liveRigRef.current) {
+      const synced = syncBuildRigInPlace(host, liveLoadoutRef.current, partOffsetsRef.current);
+      if (synced) {
+        appliedXrayRef.current = xrayRef.current;
+        flipYTargetRef.current = flippedRef.current ? computeCenteredFlipY(_flipBox.setFromObject(synced.rig.root)) : 0;
+        if (gridGroupRef.current) {
+          gridGroupRef.current.position.y = wheelContactPlaneY(synced.rig.wheels) + 0.001;
+        }
+      }
+    }
+
+    const activeRig = liveRigRef.current;
+    if (!activeRig) return;
+    if (host && activeRig.root.parent !== host) {
+      host.add(activeRig.root);
+    }
+
+    if (appliedXrayRef.current !== xrayRef.current) {
+      applyXrayToRig(activeRig, xrayRef.current);
+      appliedXrayRef.current = xrayRef.current;
+    }
+
+    damp(doorProgress, 'current', doorsTargetRef.current, 0.14, rawDt);
+    damp(windowProgress, 'current', windowsTargetRef.current, 0.14, rawDt);
+
+    for (const [jointName, targetVal] of perJointTargetMapRef.current.entries()) {
+      const curVal = perJointProgressMapRef.current.get(jointName) ?? targetVal;
+      _dampScalar.v = curVal;
+      damp(_dampScalar, 'v', targetVal, 0.10, rawDt);
+      perJointProgressMapRef.current.set(jointName, _dampScalar.v);
+    }
+
+    if (steerSweepRef.current) steerPhase.current += dt * 2.4;
+    animateRigJoints(
+      activeRig,
+      liveBasePosMapRef.current,
+      doorProgress.current,
+      windowProgress.current,
+      perJointProgressMapRef.current.size > 0 ? perJointProgressMapRef.current : undefined,
+    );
+
+    const fg = flipGroupRef.current;
+    if (fg) {
+      damp(flipRollRef, 'current', flippedRef.current ? Math.PI : 0, 0.14, rawDt);
+      damp(flipYCurRef, 'current', flippedRef.current ? flipYTargetRef.current : 0, 0.14, rawDt);
+      fg.rotation.z = flipRollRef.current;
+      fg.position.y = flipYCurRef.current;
+    }
+
+    const steerAngle = steerSweepRef.current ? Math.sin(steerPhase.current) * 0.45 : 0;
+    const steerWheel = activeRig.partsByName.get('steering_wheel');
     if (steerWheel) steerWheel.rotation.z = -steerAngle * 2;
-    if (throttlePulse) wheelSpin.current += dt * 14;
-    for (const w of rig.wheels) {
-      const wNode = rig.partsByName.get(w.name);
+    if (throttlePulseRef.current) wheelSpin.current += dt * 14;
+    for (const w of activeRig.wheels) {
+      const wNode = activeRig.partsByName.get(w.name);
       if (!wNode) continue;
       if (w.steer) wNode.rotation.y = steerAngle;
-      if (throttlePulse && w.drive) wNode.rotation.x = wheelSpin.current;
+      if (throttlePulseRef.current && w.drive) wNode.rotation.x = wheelSpin.current;
     }
-    if (throttlePulse) {
-      for (const t of rig.thrusters) {
-        const blade = rig.partsByName.get(t.name)?.getObjectByName(`${t.name}_blade`);
+    if (throttlePulseRef.current) {
+      for (const t of activeRig.thrusters) {
+        const blade = activeRig.partsByName.get(t.name)?.getObjectByName(`${t.name}_blade`);
         if (blade) blade.rotation.y += dt * (t.invertTorque ? -36 : 36);
       }
     }
   });
 
+  const activeBuildRig = liveRigRef.current ?? rig;
   const selectedObj = useMemo(
-    () => (mode === 'build' && selectedPartName && !hiddenParts.has(selectedPartName) ? rig.partsByName.get(selectedPartName) ?? null : null),
-    [mode, rig, selectedPartName, hiddenParts],
+    () =>
+      mode === 'build' && selectedPartName && !hiddenPartsRef.current.has(selectedPartName)
+        ? activeBuildRig.partsByName.get(selectedPartName) ?? null
+        : null,
+    [mode, activeBuildRig, selectedPartName],
   );
 
   const updateHoverTri = (e: ThreeEvent<PointerEvent>) => {
@@ -387,7 +484,6 @@ const SceneInner: React.FC<InnerProps> = ({
   };
 
   const stopPainting = () => { if (paintingRef.current) { paintingRef.current = false; if (orbit) orbit.enabled = true; } };
-  const flipY = useMemo(() => computeCenteredFlipY(new THREE.Box3().setFromObject(rig.root)), [rig]);
   const bubblePart = partBubble && paintSession ? paintSession.parts.get(partBubble.partId) ?? null : null;
   const holeCentroid = useMemo<[number, number, number] | null>(() => {
     if (holePts.length === 0) return null;
@@ -425,7 +521,9 @@ const SceneInner: React.FC<InnerProps> = ({
         </Environment>
       )}
       {mode !== 'test' && mode !== 'evolve' && (
-        <Grid args={[24, 24]} cellSize={0.5} cellThickness={0.5} cellColor="#3b4254" sectionSize={2} sectionThickness={1} sectionColor="#525c73" fadeDistance={22} position={[0, wheelContactPlaneY(rig.wheels) + 0.001, 0]} />
+        <group ref={gridGroupRef} position={[0, wheelContactPlaneY(activeBuildRig.wheels) + 0.001, 0]}>
+          <Grid args={[24, 24]} cellSize={0.5} cellThickness={0.5} cellColor="#3b4254" sectionSize={2} sectionThickness={1} sectionColor="#525c73" fadeDistance={22} />
+        </group>
       )}
 
       {mode === 'paint' && (
@@ -444,10 +542,11 @@ const SceneInner: React.FC<InnerProps> = ({
       {mode === 'build' && (
         <Bvh firstHitOnly>
           <group
-            position={flipped ? [0, flipY, 0] : [0, 0, 0]} rotation={flipped ? [0, 0, Math.PI] : [0, 0, 0]}
+            ref={flipGroupRef}
             onClick={(e) => {
               e.stopPropagation();
               if (e.delta > 5) return;
+              const active = liveRigRef.current ?? rig;
               const isVisible = (obj: THREE.Object3D | null): boolean => {
                 for (let n: THREE.Object3D | null = obj; n; n = n.parent) {
                   if (!n.visible) return false;
@@ -457,38 +556,39 @@ const SceneInner: React.FC<InnerProps> = ({
               const hit = e.intersections.find((h) => isVisible(h.object));
               if (!hit) return;
               let cur: THREE.Object3D | null = hit.object;
-              while (cur && !rig.partsByName.has(cur.name)) cur = cur.parent;
-              if (cur && rig.partsByName.has(cur.name)) {
+              while (cur && !active.partsByName.has(cur.name)) cur = cur.parent;
+              if (cur && active.partsByName.has(cur.name)) {
                 onOpenBuildPartMenu(cur.name, [hit.point.x, hit.point.y, hit.point.z]);
               }
             }}
             onPointerMove={(e) => {
+              const active = liveRigRef.current ?? rig;
               let cur: THREE.Object3D | null = e.object;
-              while (cur && !rig.partsByName.has(cur.name)) cur = cur.parent;
-              hoveredPartRef.current = cur && rig.partsByName.has(cur.name) ? cur.name : null;
+              while (cur && !active.partsByName.has(cur.name)) cur = cur.parent;
+              hoveredPartRef.current = cur && active.partsByName.has(cur.name) ? cur.name : null;
             }}
             onPointerOut={() => { hoveredPartRef.current = null; }}
             onDoubleClick={(e) => { e.stopPropagation(); onToggleDoors(); }}
           >
-            <primitive object={rig.root} dispose={null} />
+            <group ref={sceneRigHostRef} name="BuildRigHost" />
             {driver && (
               <Suspense fallback={null}>
-                <LazySeatedDriver body={driver} vehicle={rig.root} />
+                <LazySeatedDriver body={driver} vehicle={activeBuildRig.root} />
               </Suspense>
             )}
-            <KolmoStyle root={rig.root} enabled={kolmoStyle} />
+            <KolmoStyle root={activeBuildRig.root} enabled={kolmoStyle} />
             <SocketGhostPreviews
-              scene={rig.root}
+              scene={activeBuildRig.root}
               hoveredPartRef={hoveredPartRef}
               activePartName={selectedPartName}
               partOffsets={partOffsets}
             />
-            <PhysicsOverlays rig={rig} showPhysicsOverlays={showPhysicsOverlays} showIkDots={showIkDots} throttlePulse={throttlePulse} />
+            <PhysicsOverlays rig={activeBuildRig} showPhysicsOverlays={showPhysicsOverlays} showIkDots={showIkDots} throttlePulse={throttlePulse} />
             {selectedObj && (
               <TransformControls
                 object={selectedObj} mode="translate" size={0.65}
                 onMouseUp={() => {
-                  const base = basePosMapRef.current.get(selectedPartName!);
+                  const base = liveBasePosMapRef.current.get(selectedPartName!);
                   if (base && selectedPartName) onPartOffsetCommit(selectedPartName, [selectedObj.position.x - base.x, selectedObj.position.y - base.y, selectedObj.position.z - base.z]);
                 }}
               />
@@ -667,7 +767,6 @@ export const GarageScene: React.FC<GarageSceneProps> = (props) => {
   const knifePolyRef = useRef<SVGPolygonElement | null>(null);
   const knifeLineRef = useRef<SVGLineElement | null>(null);
   const [snapViewRequest, setSnapViewRequest] = useState<{ view: PaintSnapView; nonce: number } | null>(null);
-  const [hiddenParts, setHiddenParts] = useState<Set<string>>(() => new Set());
 
   const knifeActive = props.mode === 'paint' && Boolean(props.paintSession) && !props.doorsOpen && props.paintTool === 'knife';
   const activePart = props.paintSession?.parts.get(props.activePaintPartId) ?? null;
@@ -677,27 +776,40 @@ export const GarageScene: React.FC<GarageSceneProps> = (props) => {
     cursorNdcRef.current = null;
   }, [props.mode, props.paintSession, props.paintTool, props.doorsOpen, props.activePaintPartId]);
 
+  // Only close the Build part inspector when leaving Build mode (never on rig/geometry rebuilds).
   useEffect(() => {
-    closeBuildPartMenuSignal();
-  }, [props.mode, props.rig]);
-
-  useEffect(() => {
-    setHiddenCountSignal(hiddenParts.size);
-  }, [hiddenParts.size]);
+    if (props.mode !== 'build') closeBuildPartMenuSignal();
+  }, [props.mode]);
 
   const openBuildPartMenu = useCallback((partName: string, worldPos: [number, number, number]) => {
     openBuildPartMenuSignal(partName, worldPos);
   }, []);
 
   const runBuildPartAction = useCallback((partName: string, action: BuildPartAction) => {
+    const active = liveRigRef.current ?? props.rig;
     if (action === 'move') {
       props.onSelectPart(partName);
-    } else {
-      setHiddenParts((current) => nextHiddenPartNames(props.rig, partName, current, action));
+      return;
+    }
+    if (action === 'reset') {
+      if (partOffsetsRef.current[partName]) {
+        const nextOffsets = { ...partOffsetsRef.current };
+        delete nextOffsets[partName];
+        partOffsetsRef.current = nextOffsets;
+        dirtyBuildRef.current = true;
+      }
+      props.onResetPartOffset?.(partName);
+      if (props.selectedPartName === partName) props.onSelectPart(null);
+      return;
+    }
+    const nextHidden = nextHiddenPartNames(active, partName, hiddenPartsRef.current, action);
+    hiddenPartsRef.current = nextHidden;
+    applyHiddenPartNames(active, nextHidden);
+    setHiddenCountSignal(nextHidden.size);
+    if (action === 'hide' && props.selectedPartName === partName) {
       props.onSelectPart(null);
     }
-    closeBuildPartMenuSignal();
-  }, [props.rig, props.onSelectPart]);
+  }, [props.rig, props.onSelectPart, props.onResetPartOffset, props.selectedPartName]);
 
   const executeKnifeCut = useCallback(
     (pts: readonly [number, number][], eraseToChassis = false) => {
@@ -961,7 +1073,6 @@ export const GarageScene: React.FC<GarageSceneProps> = (props) => {
             {...props}
             cameraRef={cameraRef}
             snapViewRequest={snapViewRequest}
-            hiddenParts={hiddenParts}
             onOpenBuildPartMenu={openBuildPartMenu}
           />
           {props.mode === 'build' && <BuildPartMenuUikit onAction={runBuildPartAction} />}

@@ -381,7 +381,7 @@ test('indexedHull LOD1..LOD4 produce closed 0-open-edge solids across all 6 arch
   assertCleanClosedHull(buildIndexedHull(DEFAULT_TRUCK_SPEC), 'pickup-2door');
   assertCleanClosedHull(buildIndexedHull({ ...DEFAULT_TRUCK_SPEC, rearDoors: true }), 'pickup-4door');
   for (const lod of [1, 2, 3, 4] as const) {
-    const lodBudget = lod === 1 ? 3000 : lod === 2 ? 12000 : lod === 3 ? 48000 : 192000;
+    const lodBudget = lod === 1 ? 4000 : lod === 2 ? 14000 : lod === 3 ? 52000 : 200000;
     for (const id of GENUINE_SIX_ARCHETYPES) {
       const hull = buildArchetypeIndexedHull(ARCHETYPE_SPECS[id], { lod }, { fourDoor: id === 'pickup-ext' });
       assertCleanClosedHull(hull, `${id}@LOD${lod}`, lodBudget);

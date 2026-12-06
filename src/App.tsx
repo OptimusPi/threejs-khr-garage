@@ -7,8 +7,20 @@ import type { ExportForwardAxis, GarageMode, GlbValidationReport, PartOffsetMap,
 import { DEFAULT_LOADOUT } from './engine/vehicleSpecs';
 import { disposeObjectTree } from './engine/massInertia';
 import type { EvoFollowSlot } from './engine/cameraMath';
-import { buildProceduralVehicle, type BuiltVehicleRig } from './engine/vehicleBuilder';
-import { buildProceduralVehicleAsync } from './engine/vehicleBuildCodec';
+import { type BuiltVehicleRig } from './engine/vehicleBuilder';
+import {
+  commitLoadoutCallbackRef,
+  ensureLiveRigReady,
+  flushCommitLiveLoadout,
+  liveLoadoutRef,
+  liveRigBuildErrorSignal,
+  liveRigRef,
+  partOffsetsRef,
+  syncLiveLoadout,
+  syncLivePartOffsets,
+  topologyChangeCallbackRef,
+} from './engine/garageLiveState';
+import { effect } from '@preact/signals-core';
 import { exportVehicleGlb, exportStandaloneShapeGlb } from './engine/glbExporter';
 import { installKolmoGarageWebMcp } from './engine/webMcp';
 const CadShapeModal = React.lazy(() => import('./components/CadShapeModal').then((m) => ({ default: m.CadShapeModal })));
@@ -206,56 +218,88 @@ export default function App() {
     return () => clearTimeout(t);
   }, [statusMessage]);
 
-  const [rigState, setRigState] = useState<{ rig: BuiltVehicleRig; key: string }>(() => {
+  const [rig, setRig] = useState<BuiltVehicleRig>(() => {
     const initialLoadout = savedProject?.loadout ?? initUrl.loadout;
     const initialOffsets = savedProject?.partOffsets ?? {};
+    syncLiveLoadout(initialLoadout, true);
+    syncLivePartOffsets(initialOffsets, true);
     try {
-      const next = buildProceduralVehicle(initialLoadout, initialOffsets);
-      return { rig: next, key: JSON.stringify([initialLoadout, initialOffsets]) };
+      return ensureLiveRigReady(null);
     } catch {
-      const fallback = buildProceduralVehicle(DEFAULT_LOADOUT);
-      return { rig: fallback, key: JSON.stringify([DEFAULT_LOADOUT, {}]) };
+      syncLiveLoadout(DEFAULT_LOADOUT, true);
+      syncLivePartOffsets({}, true);
+      return ensureLiveRigReady(null);
     }
   });
-  const rig = rigState.rig;
-  const activeRigRef = useRef<BuiltVehicleRig>(rig);
-  activeRigRef.current = rig;
+
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+
+  const updateLoadoutExternal = useCallback(
+    (updater: VehicleLoadout | ((prev: VehicleLoadout) => VehicleLoadout)) => {
+      const next = typeof updater === 'function' ? updater(liveLoadoutRef.current) : updater;
+      syncLiveLoadout(next, true);
+      setGroundLoadout(next);
+      if (modeRef.current !== 'build') {
+        const synced = ensureLiveRigReady(null);
+        setRig(synced);
+      }
+    },
+    [],
+  );
+
+  const updateOffsetsExternal = useCallback(
+    (updater: PartOffsetMap | ((prev: PartOffsetMap) => PartOffsetMap)) => {
+      const next = typeof updater === 'function' ? updater(partOffsetsRef.current) : updater;
+      syncLivePartOffsets(next, true);
+      setGroundOffsets(next);
+      if (modeRef.current !== 'build') {
+        const synced = ensureLiveRigReady(null);
+        setRig(synced);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
-    const nextKey = JSON.stringify([groundLoadout, groundOffsets]);
-    if (nextKey === rigState.key) return;
-    let cancelled = false;
-    buildProceduralVehicleAsync(groundLoadout, groundOffsets)
-      .then((nextRig) => {
-        if (cancelled) {
-          nextRig.dispose();
-          return;
-        }
-        setRigState((prev) => {
-          if (prev.rig !== nextRig) prev.rig.dispose();
-          return { rig: nextRig, key: nextKey };
-        });
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        const message = err instanceof Error ? err.message : String(err);
-        if (/Superseded by newer build request/i.test(message)) return;
-        setStatusMessage(`Build error: ${message}`);
-      });
-    return () => {
-      cancelled = true;
+    commitLoadoutCallbackRef.current = (committed) => {
+      setGroundLoadout(committed);
     };
-  }, [groundLoadout, groundOffsets, rigState.key]);
+    topologyChangeCallbackRef.current = (nextRig) => {
+      setRig(nextRig);
+    };
+    const disposeErrEffect = effect(() => {
+      const err = liveRigBuildErrorSignal.value;
+      if (err) setStatusMessage(`Build error: ${err}`);
+    });
+    return () => {
+      commitLoadoutCallbackRef.current = null;
+      topologyChangeCallbackRef.current = null;
+      disposeErrEffect();
+    };
+  }, []);
 
-  useEffect(() => () => activeRigRef.current.dispose(), []);
+  useEffect(() => {
+    if (mode !== 'build') {
+      flushCommitLiveLoadout();
+      const synced = ensureLiveRigReady(null);
+      setRig(synced);
+    }
+  }, [mode]);
+
+  useEffect(() => () => {
+    liveRigRef.current?.dispose();
+    liveRigRef.current = null;
+  }, []);
+
   const mcpHostRef = useRef({ loadout: groundLoadout, mode });
-  mcpHostRef.current = { loadout: groundLoadout, mode };
+  mcpHostRef.current = { loadout: liveLoadoutRef.current, mode };
   useEffect(() => installKolmoGarageWebMcp({
-    getLoadout: () => mcpHostRef.current.loadout,
-    setLoadout: (patch) => setGroundLoadout((prev) => ({ ...prev, ...patch })),
+    getLoadout: () => liveLoadoutRef.current,
+    setLoadout: (patch) => updateLoadoutExternal((prev) => ({ ...prev, ...patch })),
     getMode: () => mcpHostRef.current.mode,
     setMode,
-  }), []);
+  }), [updateLoadoutExternal]);
   const trace = useTraceController(rig.root);
 
   const buildCurrentProjectPayload = useCallback(() => ({
@@ -333,8 +377,8 @@ export default function App() {
 
     trace.restoreTraceSnapshot(doc.traceState);
 
-    setGroundLoadout(doc.loadout);
-    setGroundOffsets(doc.partOffsets);
+    updateLoadoutExternal(doc.loadout);
+    updateOffsetsExternal(doc.partOffsets);
     setKolmoStyle(doc.kolmoStyle);
     setForwardAxis(doc.forwardAxis);
     setWorldId(doc.worldId);
@@ -454,20 +498,20 @@ export default function App() {
   const handleLoadGeneToBuild = useCallback((geneHex: string) => {
     const parsed = parseKolmogorovGene(geneHex);
     if (parsed === null) return;
-    setGroundLoadout((prev) => unpackKolmogorovGene(parsed, prev));
+    updateLoadoutExternal((prev) => unpackKolmogorovGene(parsed, prev));
     setMode('build');
     setStatusMessage(`Loaded ${formatKolmogorovGene(parsed)} into Build dock`);
-  }, []);
+  }, [updateLoadoutExternal]);
 
   const handleDriveGeneInTest = useCallback((geneHex: string) => {
     const parsed = parseKolmogorovGene(geneHex);
     if (parsed === null) return;
-    setGroundLoadout((prev) => unpackKolmogorovGene(parsed, prev));
+    updateLoadoutExternal((prev) => unpackKolmogorovGene(parsed, prev));
     setTestSource('procedural');
     setWorldId('c12-city');
     setMode('test');
     setStatusMessage(`Driving ${formatKolmogorovGene(parsed)} in Endless C12 City ∞`);
-  }, []);
+  }, [updateLoadoutExternal]);
 
   const bestChampionGeneHex =
     evoSnapshot?.hallOfFame[0]?.geneHex ??
@@ -621,16 +665,20 @@ export default function App() {
   }, [mountNativeKhrCar]);
 
   const loadProceduralIntoPainter = useCallback(() => {
+    flushCommitLiveLoadout();
+    const active = ensureLiveRigReady(null);
     paintSessionRef.current?.dispose();
-    const s = buildPaintSessionFromObject(rig.root, { rotDeg: [0, 0, 0], targetLengthM: 0, maxTargetTris: 0, sourceName: rig.root.name });
+    const s = buildPaintSessionFromObject(active.root, { rotDeg: [0, 0, 0], targetLengthM: 0, maxTargetTris: 0, sourceName: active.root.name });
     paintSessionRef.current = s; setActivePaintPartId(s.parts.keys().next().value ?? 1);
     setDoorsOpen(false);
-    setPaintVersion((v) => v + 1); setMode('paint'); setStatusMessage(`Loaded ${rig.root.name} (${s.triCount.toLocaleString()} tris)`);
-  }, [rig]);
+    setPaintVersion((v) => v + 1); setMode('paint'); setStatusMessage(`Loaded ${active.root.name} (${s.triCount.toLocaleString()} tris)`);
+  }, []);
 
   const loadUncutIntoPainter = useCallback(() => {
+    flushCommitLiveLoadout();
+    const active = ensureLiveRigReady(null);
     paintSessionRef.current?.dispose();
-    const s = buildPaintSessionFromObject(rig.root, { rotDeg: [0, 0, 0], targetLengthM: 0, maxTargetTris: 0, sourceName: `${rig.root.name}_Uncut`, fuseUncut: true });
+    const s = buildPaintSessionFromObject(active.root, { rotDeg: [0, 0, 0], targetLengthM: 0, maxTargetTris: 0, sourceName: `${active.root.name}_Uncut`, fuseUncut: true });
     paintSessionRef.current = s;
     const doorFlId = ensureSemanticPart(s, 'door_fl', 'door_fl', '#d1322c');
     setActivePaintPartId(doorFlId);
@@ -639,8 +687,8 @@ export default function App() {
     setPaintWireframe(true);
     setPaintVersion((v) => v + 1);
     setMode('paint');
-    setStatusMessage(`Loaded uncut ${rig.root.name} shell (${s.triCount.toLocaleString()} tris) — pick a Cut Target & slice with Knife`);
-  }, [rig]);
+    setStatusMessage(`Loaded uncut ${active.root.name} shell (${s.triCount.toLocaleString()} tris) — pick a Cut Target & slice with Knife`);
+  }, []);
 
   const handleQuickSelectTarget = useCallback((spec: QuickCutTargetSpec) => {
     const s = paintSessionRef.current;
@@ -727,8 +775,10 @@ export default function App() {
         }
         fname = `${s.sourceName.toLowerCase().replace(/[^a-z0-9_-]/g, '_')}_khr.glb`;
       } else {
-        res = await exportVehicleGlb(rig, forwardAxis);
-        fname = `${rig.root.name.toLowerCase()}.glb`;
+        flushCommitLiveLoadout();
+        const active = ensureLiveRigReady(null);
+        res = await exportVehicleGlb(active, forwardAxis);
+        fname = `${active.root.name.toLowerCase()}.glb`;
       }
       setLastValidation(res.validation);
       if (!res.validation.valid) {
@@ -809,7 +859,9 @@ export default function App() {
           showPhysicsOverlays={showPhysicsOverlays} showIkDots={showIkDots} steerSweep={steerSweep} throttlePulse={throttlePulse}
           gravityId={gravityId} worldId={worldId} padPaused={padPaused} padTimeScale={padSlowMo ? 0.25 : 1} ecctrlDebug={ecctrlDebug}
           fireSlugNonce={fireSlugNonce} resetPadNonce={resetPadNonce} selectedPartName={selectedPartName} onSelectPart={setSelectedPartName}
-          onToggleDoors={toggleDoors} onPartOffsetCommit={(n, off) => setGroundOffsets((p) => ({ ...p, [n]: off }))}
+          onToggleDoors={toggleDoors}
+          onPartOffsetCommit={(n, off) => updateOffsetsExternal((p) => ({ ...p, [n]: off }))}
+          onResetPartOffset={(n) => updateOffsetsExternal((p) => { const next = { ...p }; delete next[n]; return next; })}
           paintTool={paintTool} brushThrough={brushThrough} activePaintPartId={activePaintPartId} brushRadiusM={brushRadiusM}
           onPickPaintPartId={setActivePaintPartId} onPaintMutated={(msg) => { setPaintVersion((v) => v + 1); if (msg) setStatusMessage(msg); }}
           traceGuide={trace.guide} traceState={trace.traceState} onTraceDot={trace.addSurfaceDot}
@@ -887,7 +939,14 @@ export default function App() {
       </div>
 
       {mode === 'build' && (
-        <GarageBuildDock {...sharedBuildProps} loadout={groundLoadout} onUpdateLoadout={(patch) => setGroundLoadout((prev) => ({ ...prev, ...patch }))} onResetOffsets={() => { setGroundOffsets({}); setSelectedPartName(null); }} onOpenShapeCad={() => setShapeCadOpen(true)} onOpenTuneLut={() => setTuneLutOpen(true)} />
+        <GarageBuildDock
+          {...sharedBuildProps}
+          loadout={groundLoadout}
+          onUpdateLoadout={(patch) => updateLoadoutExternal((prev) => ({ ...prev, ...patch }))}
+          onResetOffsets={() => { updateOffsetsExternal({}); setSelectedPartName(null); }}
+          onOpenShapeCad={() => setShapeCadOpen(true)}
+          onOpenTuneLut={() => setTuneLutOpen(true)}
+        />
       )}
 
       <Suspense fallback={null}>
@@ -1060,7 +1119,7 @@ export default function App() {
             paintSessionRef.current.tune = nextTune;
             setPaintVersion((v) => v + 1);
           } else {
-            setGroundLoadout((prev) => ({ ...prev, tune: nextTune }));
+            updateLoadoutExternal((prev) => ({ ...prev, tune: nextTune }));
           }
         }}
         onClose={() => setTuneLutOpen(false)}
@@ -1085,8 +1144,8 @@ export default function App() {
         initialSpec={null}
         activeCount={groundLoadout.customShapes?.length ?? 0}
         onClose={() => setShapeCadOpen(false)}
-        onApply={(spec) => setGroundLoadout((prev) => ({ ...prev, customShapes: [...(prev.customShapes ?? []), spec] }))}
-        onClearAll={() => setGroundLoadout((prev) => ({ ...prev, customShapes: [] }))}
+        onApply={(spec) => updateLoadoutExternal((prev) => ({ ...prev, customShapes: [...(prev.customShapes ?? []), spec] }))}
+        onClearAll={() => updateLoadoutExternal((prev) => ({ ...prev, customShapes: [] }))}
         onExportGlb={async (spec) => { try { downloadBuffer(await exportStandaloneShapeGlb(spec), `${spec.name}.glb`); } catch (err) { setStatusMessage(`Export error: ${String(err)}`); } }}
         />
       </Suspense>
