@@ -13,10 +13,8 @@
   },
   "include": [
     "worker/**/*.ts",
-    "src/engine/evoGenetics.ts",
-    "src/engine/evoProtocol.ts",
-    "src/engine/vehicleBlueprint.ts",
-    "src/engine/vehicleSpecs.ts",
-    "src/engine/wheelMaker.ts"
+    "src/workers/**/*.ts",
+    "src/engine/**/*.ts",
+    "src/engine/archetypes/**/*.ts"
   ]
 }

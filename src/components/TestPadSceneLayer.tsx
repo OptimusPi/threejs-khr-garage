@@ -16,9 +16,16 @@ import type { BuiltVehicleRig } from '../engine/vehicleBuilder';
 import { disposeRigBundle, rigToKhrBundle } from '../engine/rigBundle';
 import {
   CAR_AMPHIBIOUS_WATER_CONFIG,
-  resolveCarThrusterCommand,
   stepVehicleWaterAndThrusters,
 } from '../engine/waterPhysics';
+import {
+  TEST_PAD_GRAVITY,
+  ZERO_STICK,
+  buildTestPadMovement,
+  type TestPadButton,
+  type TestPadControl,
+  type TestPadGravityId,
+} from '../engine/testPadInput';
 import { EndlessC12CityWorld, evalC12CityWaterLevel } from '../worlds/c12City/EndlessC12CityWorld';
 import { SpeedwayWorld } from '../worlds/speedway/SpeedwayWorld';
 import { resolveWorldSpawn, type TestWorldId } from '../worlds/speedway/worldMath';
@@ -26,10 +33,13 @@ import { KolmoStyle } from './KolmoStyle';
 import { SocketGhostPreviews } from './SocketGhostPreviews';
 import { TestPadObstacles } from './TestPadObstacles';
 
-export type TestPadButton = 'brake' | 'boost';
-export type TestPadControl = 'forward' | 'backward' | 'leftward' | 'rightward' | TestPadButton;
-export type TestPadGravityId = 'earth' | 'moon' | 'mars' | 'zero';
-export const TEST_PAD_GRAVITY: Record<TestPadGravityId, number> = { earth: -9.81, moon: -1.62, mars: -3.72, zero: 0 };
+export {
+  TEST_PAD_GRAVITY,
+  buildTestPadMovement,
+  type TestPadButton,
+  type TestPadControl,
+  type TestPadGravityId,
+} from '../engine/testPadInput';
 
 export const testPadKeyMap: KeyboardControlsEntry<TestPadControl>[] = [
   { name: 'forward', keys: ['KeyW', 'ArrowUp'] },
@@ -39,82 +49,6 @@ export const testPadKeyMap: KeyboardControlsEntry<TestPadControl>[] = [
   { name: 'brake', keys: ['KeyC'] },
   { name: 'boost', keys: ['Space', 'ShiftLeft', 'ShiftRight'] },
 ];
-
-const ZERO_STICK = { x: 0, y: 0 };
-const _stickScratch = { x: 0, y: 0 };
-
-function deadzoneStick(
-  x: number,
-  y: number,
-  out: { x: number; y: number },
-  dz = 0.08,
-): { x: number; y: number } {
-  const r = Math.hypot(x, y);
-  if (r <= dz) {
-    out.x = 0;
-    out.y = 0;
-    return out;
-  }
-  const s = (Math.min(1, r) - dz) / ((1 - dz) * r);
-  out.x = x * s;
-  out.y = y * s;
-  return out;
-}
-
-export function buildTestPadMovement(
-  keys: Record<TestPadControl, boolean>,
-  stick: { x: number; y: number } = ZERO_STICK,
-  buttons: Partial<Record<TestPadButton, boolean>> = {},
-  isWheeledCar = true,
-  hasThrusters = false,
-  submergedFraction = 0,
-  joyOut: { x: number; y: number } = { x: 0, y: 0 },
-): VehicleInput {
-  const j = deadzoneStick(stick.x, stick.y, _stickScratch);
-  const boostActive = keys.boost || Boolean(buttons.boost);
-  const brake = (keys.brake || Boolean(buttons.brake)) && !(isWheeledCar && hasThrusters && boostActive);
-  const forward = keys.forward || j.y > 0.12;
-  const backward = keys.backward || j.y < -0.12;
-  joyOut.x = j.x;
-  joyOut.y = 0;
-
-  if (!isWheeledCar) {
-    // Pure rotorcraft / drone (no wheels)
-    return {
-      forward,
-      backward,
-      steerLeft: keys.leftward,
-      steerRight: keys.rightward,
-      brake,
-      throttleUp: boostActive || forward,
-      throttleDown: backward,
-      joystickL: joyOut,
-      joystickR: ZERO_STICK,
-    };
-  }
-
-  const driveSign = (forward ? 1 : 0) - (backward ? 1 : 0);
-  const thrusterCmd = resolveCarThrusterCommand(
-    driveSign,
-    boostActive,
-    submergedFraction,
-    hasThrusters,
-  );
-
-  return {
-    forward,
-    backward,
-    steerLeft: keys.leftward,
-    steerRight: keys.rightward,
-    brake,
-    throttle: thrusterCmd.throttle,
-    boost: thrusterCmd.boost,
-    throttleUp: false,
-    throttleDown: false,
-    joystickL: joyOut,
-    joystickR: ZERO_STICK,
-  };
-}
 
 export interface TestPadSceneLayerProps {
   driver?: BuiltBodyRig | null;
@@ -224,6 +158,19 @@ function TestPadSim({
   const hudClock = useRef(0);
   const submergedRef = useRef(0);
   const joyScratchRef = useRef({ x: 0, y: 0 });
+  const movementScratchRef = useRef<VehicleInput>({
+    forward: false,
+    backward: false,
+    steerLeft: false,
+    steerRight: false,
+    brake: false,
+    throttle: 0,
+    boost: false,
+    throttleUp: false,
+    throttleDown: false,
+    joystickL: joyScratchRef.current,
+    joystickR: ZERO_STICK,
+  });
   const hoveredPartRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -305,6 +252,7 @@ function TestPadSim({
         hasThrusters,
         submergedRef.current,
         joyScratchRef.current,
+        movementScratchRef.current,
       ),
     );
 

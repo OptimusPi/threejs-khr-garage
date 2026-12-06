@@ -320,11 +320,12 @@ function dequantizeExact(code: number, min: number, max: number, bits: number): 
 
 /** The low word remains the legacy shape gene. A fifth byte preserves the body variant. */
 export const GENE_WORD = 0x100000000;
-const EXTENDED_ARCHETYPES = ['pickup-ext', 'pickup-ext', 'car-4door-trunk', 'minivan'] as const;
+const EXTENDED_ARCHETYPES = ['pickup-ext', 'pickup-ext', 'car-4door-trunk', 'minivan', 'suv-4door'] as const;
 function variantCode(loadout: VehicleLoadout): number {
   if (loadout.archetype === 'pickup-ext') return loadout.fourDoor ? 2 : 1;
   if (loadout.archetype === 'car-4door-trunk') return 3;
-  return loadout.archetype === 'minivan' ? 4 : 0;
+  if (loadout.archetype === 'minivan') return 4;
+  return loadout.archetype === 'suv-4door' ? 5 : 0;
 }
 export function packKolmogorovGene(loadout: VehicleLoadout): number {
   const base = ARCHETYPE_SPECS[loadout.archetype];
@@ -354,7 +355,8 @@ export function packKolmogorovGene(loadout: VehicleLoadout): number {
   const widBits = quantizeBits(widthM, 1.5, 2.3, 3);
   const roofBits = quantizeBits(roofY, 1.1, 2.1, 3);
   const hoodBits = quantizeBits(hoodFrac, 0.2, 0.36, 2);
-  const cabBits = quantizeBits(cabFrac, loadout.archetype === 'minivan' ? 0.56 : 0.26, loadout.archetype === 'minivan' ? 0.78 : 0.44, 2);
+  const isTallRear = loadout.archetype === 'minivan' || loadout.archetype === 'suv-4door';
+  const cabBits = quantizeBits(cabFrac, isTallRear ? 0.56 : 0.26, isTallRear ? 0.78 : 0.44, 2);
   const backBits = quantizeBits(backlightDeg, 20, 90, 3);
   const liftBits = quantizeBits(loadout.rideHeightM, 0, 0.32, 2);
   const tireBits = quantizeBits(loadout.wheelPuck.radius, 0.24, 0.6, 3);
@@ -393,7 +395,8 @@ export function unpackKolmogorovGene(gene: number, baseLoadout: VehicleLoadout =
   const widthM = dequantizeExact((u >>> 12) & 0x7, 1.5, 2.3, 3);
   const roofY = dequantizeExact((u >>> 15) & 0x7, 1.1, 2.1, 3);
   const hoodFrac = dequantizeExact((u >>> 18) & 0x3, 0.2, 0.36, 2);
-  const cabFrac = Math.min(0.95 - hoodFrac, dequantizeExact((u >>> 20) & 0x3, archetype === 'minivan' ? 0.56 : 0.26, archetype === 'minivan' ? 0.78 : 0.44, 2));
+  const isTallRear = archetype === 'minivan' || archetype === 'suv-4door';
+  const cabFrac = Math.min(0.95 - hoodFrac, dequantizeExact((u >>> 20) & 0x3, isTallRear ? 0.56 : 0.26, isTallRear ? 0.78 : 0.44, 2));
   const hoodLenM = r4(lengthM * hoodFrac);
   const cabLenM = r4(lengthM * cabFrac);
   const rearLenM = r4(lengthM - hoodLenM - cabLenM); // rearFrac in [0.20 .. 0.54] -> rearLenM >= 0.72 m

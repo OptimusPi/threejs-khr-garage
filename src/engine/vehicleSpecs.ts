@@ -1,10 +1,11 @@
 import { spec as car2DoorTrunk } from './archetypes/car2DoorTrunk';
 import { spec as car4DoorTrunk } from './archetypes/car4DoorTrunk';
 import { spec as minivan } from './archetypes/minivan';
+import { spec as suv4Door } from './archetypes/suv4Door';
 import { DEFAULT_WHEEL_PUCK } from './wheelMaker';
 import type { KolmogorovDriveTune } from './kolmogorovTune';
 
-export type VehicleArchetypeId = 'pickup' | 'pickup-ext' | 'car-2door-trunk' | 'car-4door-trunk' | 'minivan';
+export type VehicleArchetypeId = 'pickup' | 'pickup-ext' | 'car-2door-trunk' | 'car-4door-trunk' | 'minivan' | 'suv-4door';
 
 /** True for every pickup-family archetype (standard cab + extended cab). */
 export const isPickupArchetype = (id: VehicleArchetypeId): boolean => id === 'pickup' || id === 'pickup-ext';
@@ -294,6 +295,7 @@ export const ARCHETYPE_SPECS: Record<VehicleArchetypeId, ArchetypeSpec> = {
   'car-2door-trunk': car2DoorTrunk,
   'car-4door-trunk': car4DoorTrunk,
   'minivan': minivan,
+  'suv-4door': suv4Door,
 };
 
 export const DEFAULT_LOADOUT: VehicleLoadout = {

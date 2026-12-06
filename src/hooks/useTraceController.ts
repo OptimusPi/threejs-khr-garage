@@ -84,6 +84,21 @@ export function useTraceController(proceduralRoot: THREE.Group) {
     setStepIdx(0);
   }, []);
 
+  const restoreTraceSnapshot = useCallback(
+    (snapshot: { state: TraceShellState; stepIdx: number; wallThicknessCm: number } | null) => {
+      if (!snapshot) {
+        setTraceState(createEmptyTraceState());
+        setStepIdx(0);
+        setWallThicknessCm(4);
+        return;
+      }
+      setTraceState(snapshot.state);
+      setStepIdx(snapshot.stepIdx);
+      setWallThicknessCm(snapshot.wallThicknessCm);
+    },
+    [],
+  );
+
   void guideVersion;
   return {
     guide: guideRef.current,
@@ -102,5 +117,6 @@ export function useTraceController(proceduralRoot: THREE.Group) {
     popDraftDot,
     clearDraft,
     resetAll,
+    restoreTraceSnapshot,
   };
 }

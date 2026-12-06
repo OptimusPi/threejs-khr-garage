@@ -1,9 +1,9 @@
 import React from 'react';
-import type { TestPadGravityId } from './TestPadSceneLayer';
+import type { TestPadGravityId, TestVehicleSource } from '../engine/testPadInput';
 import type { TestWorldId } from '../worlds/speedway/worldMath';
 import { ChevronDown, ChevronUp, Crosshair, DoorOpen, Gamepad2, Gauge, RotateCcw, Square } from 'lucide-react';
 
-export type TestVehicleSource = 'procedural' | 'imported' | 'traced' | 'native_khr';
+export type { TestVehicleSource };
 
 export interface TestPadDockProps {
   doorsOpen: boolean;

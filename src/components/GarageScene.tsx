@@ -16,6 +16,7 @@ import {
   type PaintableMeshSession,
 } from '../engine/paintSegmenter';
 import { compilePaintSessionToVehicleRig, cutWheelCylinderAtPoint } from '../engine/paintVehicleRig';
+import { animateRigJoints } from '../engine/jointActuation';
 import { PhysicsOverlays } from './PhysicsOverlays';
 import { KolmoStyle } from './KolmoStyle';
 import { SocketGhostPreviews } from './SocketGhostPreviews';
@@ -74,38 +75,6 @@ const INTERNAL_NAMES = new Set([
   'engine', 'radiator', 'gearbox', 'fuel_tank', 'dashboard', 'steering_wheel', 'shifter', 'pedals',
   'seat_fl', 'seat_fr', 'seat_bench', 'seat_rear_bench', 'chassis_floorplate',
 ]);
-
-function applyAxisAngle(node: THREE.Object3D, axis: [number, number, number], angle: number): void {
-  if (axis[0] !== 0) node.rotation.x = angle; else if (axis[1] !== 0) node.rotation.y = angle; else node.rotation.z = angle;
-}
-
-function animateRigJoints(
-  targetRig: BuiltVehicleRig,
-  basePositions: ReadonlyMap<string, THREE.Vector3>,
-  progress: number,
-  windowProgress = progress,
-): void {
-  for (const j of targetRig.joints) {
-    const node = targetRig.partsByName.get(j.nodeName);
-    if (!node || j.kind === 'fixed') continue;
-    if (j.kind === 'revolute') {
-      const target =
-        j.role === 'door_fl' || j.role === 'door_rl' ? -1.08
-        : j.role === 'door_fr' || j.role === 'door_rr' ? 1.08
-        : j.nodeName === 'liftgate' ? 1.32
-        : j.role === 'trunk' ? 0.95 : j.role === 'hood' ? -0.95 : j.role === 'tailgate' ? -1.48
-        : j.limits[0] < 0 ? j.limits[0] : j.limits[1];
-      applyAxisAngle(node, j.axis, target * progress);
-    } else {
-      const base = basePositions.get(j.nodeName);
-      const travelProgress = j.role === 'glass' ? windowProgress
-        : j.nodeName.startsWith('slide_carrier_') ? Math.min(1, progress * 4)
-        : j.nodeName.startsWith('door_slide_') ? Math.max(0, (progress - 0.25) / 0.75) : progress;
-      const target = j.limits[0] < 0 ? j.limits[0] : j.limits[1];
-      if (base) node.position.set(base.x + j.axis[0] * target * travelProgress, base.y + j.axis[1] * target * travelProgress, base.z + j.axis[2] * target * travelProgress);
-    }
-  }
-}
 
 interface InnerProps extends GarageSceneProps {
   cameraRef: React.RefObject<THREE.Camera | null>;

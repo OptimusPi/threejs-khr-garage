@@ -1,13 +1,14 @@
 import type { BuiltBodyRig } from './engine/seatedDriver';
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { disposeKhrBundle, type KhrAssetBundle } from '@khr3/core';
+import { disposeKhrBundle, loadKhrGlb, type KhrAssetBundle } from '@khr3/core';
 import { Car, Code2, Scissors, Upload } from 'lucide-react';
 import type { ExportForwardAxis, GarageMode, GlbValidationReport, PartOffsetMap, VehicleLoadout, VehicleSemanticRole } from './engine/vehicleSpecs';
 import { DEFAULT_LOADOUT } from './engine/vehicleSpecs';
 import { disposeObjectTree } from './engine/massInertia';
 import type { EvoFollowSlot } from './engine/cameraMath';
 import { buildProceduralVehicle, type BuiltVehicleRig } from './engine/vehicleBuilder';
+import { buildProceduralVehicleAsync } from './engine/vehicleBuildCodec';
 import { exportVehicleGlb, exportStandaloneShapeGlb } from './engine/glbExporter';
 import { installKolmoGarageWebMcp } from './engine/webMcp';
 const CadShapeModal = React.lazy(() => import('./components/CadShapeModal').then((m) => ({ default: m.CadShapeModal })));
@@ -15,8 +16,8 @@ const TuneLutModal = React.lazy(() => import('./components/TuneLutModal').then((
 import { isDefaultKolmogorovTune, resolveLoadoutFromUrlToken } from './engine/kolmogorovTune';
 import {
   buildPaintSessionFromObject, buildProceduralImportStarter, ensureSemanticPart, ingestUniversalGarageFile,
-  isolatePaintPart, mergePaintParts, pickDistinctPartColor, redoPaint, rotatePaintSession,
-  setPaintDisplayMode, syncPaintColors, undoPaint,
+  isolatePaintPart, mergePaintParts, pickDistinctPartColor, redoPaint, restorePaintSession, rotatePaintSession,
+  serializePaintSession, setPaintDisplayMode, syncPaintColors, undoPaint,
   UNIVERSAL_CAD_ACCEPT, type PaintableMeshSession, type QuickCutTargetSpec, type UniversalCadImportResult,
 } from './engine/paintSegmenter';
 import { autoSegmentUncutVehicle, compilePaintSessionToVehicleRig } from './engine/paintVehicleRig';
@@ -35,7 +36,16 @@ const ImportGateModal = React.lazy(() => import('./components/ImportGateModal').
 const PaintDock = React.lazy(() => import('./components/PaintDock').then((m) => ({ default: m.PaintDock })));
 const EvolutionDock = React.lazy(() => import('./components/EvolutionDock').then((m) => ({ default: m.EvolutionDock })));
 const EvolutionHudOverlay = React.lazy(() => import('./components/EvolutionHudOverlay').then((m) => ({ default: m.EvolutionHudOverlay })));
-import { loadSavedGarageProject, parseGarageProject, saveGarageProject, serializeGarageProject } from './engine/garageProject';
+import {
+  arrayBufferToBase64,
+  base64ToArrayBuffer,
+  loadSavedGarageProject,
+  loadSavedGarageProjectAsync,
+  parseGarageProject,
+  saveGarageProjectIdb,
+  serializeGarageProject,
+  type GarageProjectDocumentV2,
+} from './engine/garageProject';
 import { EvoRoomClient } from './engine/evoClient';
 import { dailyCourseSeed } from './engine/evoGenetics';
 import { EVO_POP_SIZE, type CarEvalResult, type RoomSnapshot } from './engine/evoProtocol';
@@ -164,16 +174,6 @@ export default function App() {
     return () => window.removeEventListener('resize', sync);
   }, []);
   const [forwardAxis, setForwardAxis] = useState<ExportForwardAxis>(() => savedProject?.forwardAxis ?? '+Z');
-  useEffect(() => {
-    saveGarageProject({
-      loadout: groundLoadout,
-      partOffsets: groundOffsets,
-      kolmoStyle,
-      forwardAxis,
-      worldId,
-      gravityId,
-    });
-  }, [groundLoadout, groundOffsets, kolmoStyle, forwardAxis, worldId, gravityId]);
   const [exporting, setExporting] = useState(false);
   const [lastValidation, setLastValidation] = useState<GlbValidationReport | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null), [dragOver, setDragOver] = useState(false);
@@ -206,25 +206,48 @@ export default function App() {
     return () => clearTimeout(t);
   }, [statusMessage]);
 
-  const lastGoodRigRef = useRef<BuiltVehicleRig | null>(null);
-  const rigBuild = useMemo(() => {
+  const [rigState, setRigState] = useState<{ rig: BuiltVehicleRig; key: string }>(() => {
+    const initialLoadout = savedProject?.loadout ?? initUrl.loadout;
+    const initialOffsets = savedProject?.partOffsets ?? {};
     try {
-      const next = buildProceduralVehicle(groundLoadout, groundOffsets);
-      lastGoodRigRef.current = next;
-      return { rig: next, error: null as string | null };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (lastGoodRigRef.current) return { rig: lastGoodRigRef.current, error: message };
+      const next = buildProceduralVehicle(initialLoadout, initialOffsets);
+      return { rig: next, key: JSON.stringify([initialLoadout, initialOffsets]) };
+    } catch {
       const fallback = buildProceduralVehicle(DEFAULT_LOADOUT);
-      lastGoodRigRef.current = fallback;
-      return { rig: fallback, error: `${message} (using default loadout)` };
+      return { rig: fallback, key: JSON.stringify([DEFAULT_LOADOUT, {}]) };
     }
-  }, [groundLoadout, groundOffsets]);
-  const rig = rigBuild.rig;
+  });
+  const rig = rigState.rig;
+  const activeRigRef = useRef<BuiltVehicleRig>(rig);
+  activeRigRef.current = rig;
+
   useEffect(() => {
-    if (rigBuild.error) setStatusMessage(`Build error: ${rigBuild.error}`);
-  }, [rigBuild.error]);
-  useEffect(() => () => rig.dispose(), [rig]);
+    const nextKey = JSON.stringify([groundLoadout, groundOffsets]);
+    if (nextKey === rigState.key) return;
+    let cancelled = false;
+    buildProceduralVehicleAsync(groundLoadout, groundOffsets)
+      .then((nextRig) => {
+        if (cancelled) {
+          nextRig.dispose();
+          return;
+        }
+        setRigState((prev) => {
+          if (prev.rig !== nextRig) prev.rig.dispose();
+          return { rig: nextRig, key: nextKey };
+        });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const message = err instanceof Error ? err.message : String(err);
+        if (/Superseded by newer build request/i.test(message)) return;
+        setStatusMessage(`Build error: ${message}`);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [groundLoadout, groundOffsets, rigState.key]);
+
+  useEffect(() => () => activeRigRef.current.dispose(), []);
   const mcpHostRef = useRef({ loadout: groundLoadout, mode });
   mcpHostRef.current = { loadout: groundLoadout, mode };
   useEffect(() => installKolmoGarageWebMcp({
@@ -234,6 +257,115 @@ export default function App() {
     setMode,
   }), []);
   const trace = useTraceController(rig.root);
+
+  const buildCurrentProjectPayload = useCallback(() => ({
+    mode,
+    testSource,
+    loadout: groundLoadout,
+    partOffsets: groundOffsets,
+    kolmoStyle,
+    forwardAxis,
+    worldId,
+    gravityId,
+    nativeKhrCar: nativeKhrCar
+      ? {
+          fileName: nativeKhrCar.fileName,
+          glbBase64: arrayBufferToBase64(nativeKhrCar.rawBuffer),
+        }
+      : null,
+    paintSession: paintSessionRef.current ? serializePaintSession(paintSessionRef.current) : null,
+    traceState:
+      trace.traceState.panels.length > 0 || trace.traceState.vertices.length > 0
+        ? {
+            state: trace.traceState,
+            stepIdx: trace.stepIdx,
+            wallThicknessCm: trace.wallThicknessCm,
+          }
+        : null,
+  }), [
+    mode,
+    testSource,
+    groundLoadout,
+    groundOffsets,
+    kolmoStyle,
+    forwardAxis,
+    worldId,
+    gravityId,
+    nativeKhrCar,
+    trace.traceState,
+    trace.stepIdx,
+    trace.wallThicknessCm,
+  ]);
+
+  const applyProjectDocument = useCallback(async (doc: GarageProjectDocumentV2) => {
+    let stagedNative: { bundle: KhrAssetBundle; rawBuffer: ArrayBuffer; fileName: string } | null = null;
+    let stagedPaint: PaintableMeshSession | null = null;
+
+    try {
+      if (doc.nativeKhrCar) {
+        const rawBuffer = base64ToArrayBuffer(doc.nativeKhrCar.glbBase64);
+        const bundle = await loadKhrGlb(rawBuffer);
+        stagedNative = { bundle, rawBuffer, fileName: doc.nativeKhrCar.fileName };
+      }
+      if (doc.paintSession) {
+        stagedPaint = restorePaintSession(doc.paintSession);
+      }
+    } catch (err) {
+      if (stagedNative) disposeKhrBundle(stagedNative.bundle);
+      stagedPaint?.dispose();
+      throw err;
+    }
+
+    const prevNative = nativeKhrCarRef.current;
+    nativeKhrCarRef.current = stagedNative;
+    setNativeKhrCar(stagedNative);
+    if (prevNative && prevNative.bundle !== stagedNative?.bundle) {
+      disposeKhrBundle(prevNative.bundle);
+    }
+
+    const prevPaint = paintSessionRef.current;
+    paintSessionRef.current = stagedPaint;
+    if (prevPaint && prevPaint !== stagedPaint) {
+      prevPaint.dispose();
+    }
+    setActivePaintPartId(stagedPaint ? (stagedPaint.parts.keys().next().value ?? 1) : 1);
+    setPaintVersion((v) => v + 1);
+
+    trace.restoreTraceSnapshot(doc.traceState);
+
+    setGroundLoadout(doc.loadout);
+    setGroundOffsets(doc.partOffsets);
+    setKolmoStyle(doc.kolmoStyle);
+    setForwardAxis(doc.forwardAxis);
+    setWorldId(doc.worldId);
+    setGravityId(doc.gravityId);
+    setTestSource(doc.testSource);
+    setMode(doc.mode);
+  }, [trace]);
+
+  const idbRestoreAttemptedRef = useRef(false);
+  useEffect(() => {
+    if (initUrl.hasUrlOverride || idbRestoreAttemptedRef.current) return;
+    idbRestoreAttemptedRef.current = true;
+    void loadSavedGarageProjectAsync().then((doc) => {
+      if (!doc) return;
+      if (!doc.nativeKhrCar && !doc.paintSession && !doc.traceState) return;
+      return applyProjectDocument(doc);
+    }).catch((err) => {
+      setStatusMessage(`Project restore warning: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }, [initUrl.hasUrlOverride, applyProjectDocument]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void saveGarageProjectIdb(buildCurrentProjectPayload()).then((res) => {
+        if (!res.ok && res.reason) {
+          setStatusMessage(`Auto-save warning: ${res.reason}`);
+        }
+      });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [buildCurrentProjectPayload, paintVersion]);
 
   const importedRig = useMemo<BuiltVehicleRig | null>(() => {
     void paintVersion;
@@ -374,16 +506,9 @@ export default function App() {
     }
   }, [mode, bestChampionGeneHex, buildGeneHex, groundLoadout.tune, evoRoomMode]);
 
-  const handleSaveProject = useCallback(() => {
-    const projectPayload = {
-      loadout: groundLoadout,
-      partOffsets: groundOffsets,
-      kolmoStyle,
-      forwardAxis,
-      worldId,
-      gravityId,
-    };
-    saveGarageProject(projectPayload);
+  const handleSaveProject = useCallback(async () => {
+    const projectPayload = buildCurrentProjectPayload();
+    const saveRes = await saveGarageProjectIdb(projectPayload);
     const json = serializeGarageProject(projectPayload);
     const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
     const a = document.createElement('a');
@@ -391,24 +516,27 @@ export default function App() {
     a.download = `${groundLoadout.archetype}.kolmo-garage.json`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setStatusMessage(`Saved ${groundLoadout.archetype}.kolmo-garage.json`);
-  }, [groundLoadout, groundOffsets, kolmoStyle, forwardAxis, worldId, gravityId]);
+    setStatusMessage(
+      saveRes.ok
+        ? `Saved ${groundLoadout.archetype}.kolmo-garage.json`
+        : `Downloaded file (storage warning: ${saveRes.reason ?? 'unavailable'})`,
+    );
+  }, [buildCurrentProjectPayload, groundLoadout.archetype]);
 
   const handleLoadProject = useCallback(async (file: File) => {
     try {
       const parsed = parseGarageProject(await file.text());
-      setGroundLoadout(parsed.loadout);
-      setGroundOffsets(parsed.partOffsets);
-      setKolmoStyle(parsed.kolmoStyle);
-      setForwardAxis(parsed.forwardAxis);
-      setWorldId(parsed.worldId);
-      setGravityId(parsed.gravityId);
-      saveGarageProject(parsed);
-      setStatusMessage(`Loaded project ${file.name} (${parsed.loadout.archetype})`);
+      await applyProjectDocument(parsed);
+      const saveRes = await saveGarageProjectIdb(parsed);
+      setStatusMessage(
+        saveRes.ok
+          ? `Loaded project ${file.name} (${parsed.loadout.archetype})`
+          : `Loaded ${file.name} (storage warning: ${saveRes.reason ?? 'unavailable'})`,
+      );
     } catch (err) {
       setStatusMessage(`Project load error: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }, []);
+  }, [applyProjectDocument]);
 
   const clearPendingNativeKhr = useCallback(() => {
     const pending = pendingNativeKhrRef.current;

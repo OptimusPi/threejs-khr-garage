@@ -1585,4 +1585,208 @@ export function buildPaintSessionFromObject(
   return session;
 }
 
+export interface SerializedPaintSession {
+  sourceName: string;
+  displayMode: PaintDisplayMode;
+  boundsSizeM: [number, number, number];
+  nextPartId: number;
+  rawTriCount?: number;
+  tune?: KolmogorovDriveTune;
+  parts: PaintPartEntry[];
+  triCount: number;
+  positionsBase64: string;
+  normalsBase64: string;
+  smoothNormalsBase64: string;
+  uvsBase64: string | null;
+  indicesBase64: string | null;
+  facePartIdsBase64: string;
+  triMatIdsBase64: string;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+  }
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  if (typeof b64 !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(b64) || b64.length % 4 !== 0) {
+    throw new Error('Invalid base64 payload in paint session');
+  }
+  if (typeof Buffer !== 'undefined') {
+    const buf = Buffer.from(b64, 'base64');
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function typedToBase64(view: ArrayBufferView): string {
+  return bytesToBase64(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+}
+
+function base64ToFloat32(b64: string): Float32Array {
+  const bytes = base64ToBytes(b64);
+  if (bytes.byteLength % 4 !== 0) throw new Error('Corrupt Float32 payload length');
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Float32Array(copy.buffer);
+}
+
+function base64ToInt32(b64: string): Int32Array {
+  const bytes = base64ToBytes(b64);
+  if (bytes.byteLength % 4 !== 0) throw new Error('Corrupt Int32 payload length');
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Int32Array(copy.buffer);
+}
+
+function base64ToUint32(b64: string): Uint32Array {
+  const bytes = base64ToBytes(b64);
+  if (bytes.byteLength % 4 !== 0) throw new Error('Corrupt Uint32 payload length');
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Uint32Array(copy.buffer);
+}
+
+export function serializePaintSession(session: PaintableMeshSession): SerializedPaintSession {
+  const posAttr = session.geometry.attributes.position.array as Float32Array;
+  const nrmAttr = session.geometry.attributes.normal.array as Float32Array;
+  const uvAttr = session.geometry.attributes.uv ? (session.geometry.attributes.uv.array as Float32Array) : null;
+  const idxAttr = session.geometry.index ? (session.geometry.index.array as ArrayLike<number>) : null;
+  const idxTyped = idxAttr ? Uint32Array.from(idxAttr) : null;
+
+  return {
+    sourceName: session.sourceName,
+    displayMode: session.displayMode,
+    boundsSizeM: [...session.boundsSizeM],
+    nextPartId: session.nextPartId,
+    ...(session.rawTriCount !== undefined ? { rawTriCount: session.rawTriCount } : {}),
+    ...(session.tune ? { tune: session.tune } : {}),
+    parts: Array.from(session.parts.values()).map((p) => ({ ...p })),
+    triCount: session.triCount,
+    positionsBase64: typedToBase64(posAttr),
+    normalsBase64: typedToBase64(nrmAttr),
+    smoothNormalsBase64: typedToBase64(session.smoothNormals),
+    uvsBase64: uvAttr ? typedToBase64(uvAttr) : null,
+    indicesBase64: idxTyped ? typedToBase64(idxTyped) : null,
+    facePartIdsBase64: typedToBase64(session.triPartIds),
+    triMatIdsBase64: typedToBase64(session.triMatIds),
+  };
+}
+
+export function restorePaintSession(serialized: SerializedPaintSession): PaintableMeshSession {
+  const positions = base64ToFloat32(serialized.positionsBase64);
+  const normals = base64ToFloat32(serialized.normalsBase64);
+  const smoothNormals = base64ToFloat32(serialized.smoothNormalsBase64);
+  const uvs = serialized.uvsBase64 ? base64ToFloat32(serialized.uvsBase64) : null;
+  const indices = serialized.indicesBase64 ? base64ToUint32(serialized.indicesBase64) : null;
+  const triPartIds = base64ToInt32(serialized.facePartIdsBase64);
+  const triMatIds = base64ToInt32(serialized.triMatIdsBase64);
+
+  if (positions.length === 0 || positions.length % 3 !== 0) {
+    throw new Error('Paint session positions must be a non-empty vec3 array');
+  }
+  if (normals.length !== positions.length || smoothNormals.length !== positions.length) {
+    throw new Error('Paint session normals length mismatch');
+  }
+  for (let i = 0; i < positions.length; i++) {
+    if (!Number.isFinite(positions[i]) || !Number.isFinite(normals[i])) {
+      throw new Error('Paint session contains non-finite geometry values');
+    }
+  }
+  const triCount = indices ? Math.floor(indices.length / 3) : Math.floor(positions.length / 9);
+  if (triCount <= 0 || triPartIds.length !== triCount || triMatIds.length !== triCount) {
+    throw new Error('Paint session triangle/part count mismatch');
+  }
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  if (uvs && uvs.length === (positions.length / 3) * 2) {
+    geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  }
+  if (indices) geometry.setIndex(new THREE.BufferAttribute(indices, 1));
+  geometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(positions.length), 3));
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+
+  const bvh = new MeshBVH(geometry, { indirect: true });
+  (geometry as THREE.BufferGeometry & { boundsTree?: MeshBVH }).boundsTree = bvh;
+
+  const material = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.55,
+    metalness: 0.1,
+    flatShading: true,
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
+  });
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.name = 'PaintableVehicleMesh';
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  mesh.raycast = acceleratedRaycast;
+
+  const triCentroids = new Float32Array(triCount * 3);
+  const triNormals = new Float32Array(triCount * 3);
+  for (let t = 0; t < triCount; t++) {
+    const ia = indices ? indices[t * 3]! * 3 : t * 9;
+    const ib = indices ? indices[t * 3 + 1]! * 3 : t * 9 + 3;
+    const ic = indices ? indices[t * 3 + 2]! * 3 : t * 9 + 6;
+    triCentroids[t * 3] = (positions[ia] + positions[ib] + positions[ic]) / 3;
+    triCentroids[t * 3 + 1] = (positions[ia + 1] + positions[ib + 1] + positions[ic + 1]) / 3;
+    triCentroids[t * 3 + 2] = (positions[ia + 2] + positions[ib + 2] + positions[ic + 2]) / 3;
+    triNormals[t * 3] = normals[ia];
+    triNormals[t * 3 + 1] = normals[ia + 1];
+    triNormals[t * 3 + 2] = normals[ia + 2];
+  }
+
+  const parts = new Map<number, PaintPartEntry>();
+  for (const p of serialized.parts) {
+    parts.set(p.id, { ...p });
+  }
+
+  const session: PaintableMeshSession = {
+    sourceName: serialized.sourceName || 'Restored_Vehicle',
+    mesh,
+    geometry,
+    material,
+    sourceMaterials: [],
+    displayMode: serialized.displayMode === 'original' ? 'original' : 'segments',
+    bvh,
+    triCount,
+    rawTriCount: serialized.rawTriCount ?? triCount,
+    triPartIds,
+    triMatIds,
+    triCentroids,
+    triNormals,
+    smoothNormals,
+    parts,
+    nextPartId: Math.max(2, serialized.nextPartId || parts.size + 1),
+    undoStack: [],
+    redoStack: [],
+    boundsSizeM: serialized.boundsSizeM,
+    ...(serialized.tune ? { tune: serialized.tune } : {}),
+    dispose: () => {
+      (geometry as THREE.BufferGeometry & { boundsTree?: MeshBVH }).boundsTree = undefined;
+      geometry.dispose();
+      material.dispose();
+    },
+  };
+  recountPartTris(session);
+  syncPaintColors(session);
+  return session;
+}
+
 const r3 = (n: number) => Math.round(n * 1000) / 1000;

@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { computeUnitFaceNormal, computeUnitThicknessOffset } from './cadLoft';
 import { resolveFrame, type MasterHullFrame, type MasterHullOptions } from './masterHull';
-import { DOOR_SHUT_LINE_M, computeTruckSlicePlanes, type TruckSlicePlanes, type TruckSpec } from './truckSpec';
+import { DOOR_SHUT_LINE_M, computeTruckSlicePlanes, type HullBodyKind, type TruckSlicePlanes, type TruckSpec } from './truckSpec';
+import type { ArchetypeSpec, VehicleLoadout } from './vehicleSpecs';
 
 /**
  * Parametric, topologically-connected pickup hull.
@@ -19,12 +20,12 @@ import { DOOR_SHUT_LINE_M, computeTruckSlicePlanes, type TruckSlicePlanes, type 
 export type HullPanelId =
   | 'nose' | 'hood' | 'fender_fl' | 'fender_fr'
   | 'cab' | 'door_fl' | 'door_fr' | 'door_rl' | 'door_rr'
-  | 'bed' | 'tail_corner_l' | 'tail_corner_r' | 'tailgate'
+  | 'bed' | 'rear_quarters' | 'trunk' | 'liftgate' | 'tail_corner_l' | 'tail_corner_r' | 'tailgate'
   | 'apron'
   | 'windshield' | 'backlight' | 'glass_door_fl' | 'glass_door_fr' | 'glass_door_rl' | 'glass_door_rr' | 'glass_quarter_l' | 'glass_quarter_r';
 
 export const HULL_GLASS_IDS: ReadonlySet<HullPanelId> = new Set<HullPanelId>([
-  'windshield', 'backlight', 'glass_door_fl', 'glass_door_fr', 'glass_door_rl', 'glass_door_rr',
+  'windshield', 'backlight', 'glass_door_fl', 'glass_door_fr', 'glass_door_rl', 'glass_door_rr', 'glass_quarter_l', 'glass_quarter_r',
 ]);
 
 export interface IndexedHull {
@@ -205,7 +206,94 @@ function buildStations(
   return out;
 }
 
+export function archetypeSpecToTruckSpec(
+  spec: ArchetypeSpec,
+  loadout: Partial<Pick<VehicleLoadout, 'fourDoor' | 'wheelbaseScale' | 'trackScale'>> = {},
+): TruckSpec {
+  const wb = loadout.wheelbaseScale ?? 1;
+  const ts = loadout.trackScale ?? 1;
+  let bodyKind: HullBodyKind = 'pickup';
+  let id: TruckSpec['id'] = 'pickup-2door';
+  let doorLenFractionOfCab = 0.72;
+  let rearDoors = false;
+  let rearDoorLenFractionOfCab: number | undefined;
+
+  if (spec.id === 'pickup-ext') {
+    id = 'pickup-ext-cab';
+    rearDoors = Boolean(loadout.fourDoor);
+    doorLenFractionOfCab = rearDoors ? 0.56 : 0.62;
+    rearDoorLenFractionOfCab = 0.26;
+  } else if (spec.id === 'car-2door-trunk') {
+    bodyKind = 'coupe';
+    id = 'car-2door-trunk';
+    doorLenFractionOfCab = 0.62;
+  } else if (spec.id === 'car-4door-trunk') {
+    bodyKind = 'sedan';
+    id = 'car-4door-trunk';
+    doorLenFractionOfCab = 0.44;
+    rearDoors = true;
+    rearDoorLenFractionOfCab = 0.44;
+  } else if (spec.id === 'minivan') {
+    bodyKind = 'minivan';
+    id = 'minivan';
+    doorLenFractionOfCab = 0.30;
+    rearDoors = true;
+    rearDoorLenFractionOfCab = 0.36;
+  } else if (spec.id === 'suv-4door') {
+    bodyKind = 'suv';
+    id = 'suv-4door';
+    doorLenFractionOfCab = 0.34;
+    rearDoors = true;
+    rearDoorLenFractionOfCab = 0.32;
+  }
+
+  return {
+    id,
+    bodyKind,
+    label: spec.label,
+    shortLabel: spec.shortLabel,
+    lengthM: spec.lengthM * wb,
+    widthM: spec.widthM * ts,
+    chassisBottomY: spec.chassisBottomY,
+    beltlineY: spec.beltlineY,
+    roofY: spec.roofY,
+    hoodLenM: spec.hoodLenM * wb,
+    cabLenM: spec.cabLenM * wb,
+    bedLenM: spec.rearLenM * wb,
+    doorLenFractionOfCab,
+    ...(rearDoors ? { rearDoors: true, rearDoorLenFractionOfCab } : {}),
+    tailCornerLenM: Math.min(0.22 * wb, Math.max(0.08, spec.rearLenM * wb * 0.4)),
+    hoodSeamInsetM: 0.14,
+    bedFloorAboveChassisM: 0.062,
+    bedWallThicknessM: 0.06,
+    tailgateRakeDeg: spec.tailRakeDeg,
+    hoodSlopeDeg: spec.hoodSlopeDeg,
+    windshieldDeg: spec.windshieldDeg,
+    backlightDeg: spec.backlightDeg,
+    tumblehomeDeg: spec.tumblehomeDeg,
+    approachDeg: spec.approachDeg,
+    departureDeg: spec.departureDeg,
+    noseTaperRatio: spec.noseTaperRatio,
+    tailTaperRatio: spec.tailTaperRatio,
+    rockerTuckM: spec.rockerTuckM,
+    frontAxleZ: spec.axleZList[0] * wb,
+    rearAxleZ: spec.axleZList[spec.axleZList.length - 1] * wb,
+    panelThicknessM: 0.02,
+    baseMassKg: spec.baseMassKg,
+    engineHp: spec.engineHp,
+  };
+}
+
+export function buildArchetypeIndexedHull(
+  spec: ArchetypeSpec,
+  options: IndexedHullOptions = {},
+  loadout?: Partial<Pick<VehicleLoadout, 'fourDoor' | 'wheelbaseScale' | 'trackScale'>>,
+): IndexedHull {
+  return buildIndexedHull(archetypeSpecToTruckSpec(spec, loadout), options);
+}
+
 export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = {}): IndexedHull {
+  const bodyKind: HullBodyKind = spec.bodyKind ?? 'pickup';
   const frame = resolveFrame(spec, options);
   const planes = computeTruckSlicePlanes(spec);
   const { NS, NG, NA1, NA2, maxStepM: maxStep, archSegs } = lodResolution(options.lod);
@@ -368,14 +456,26 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
       // Stopping glass at zRoofFront turns that entire triangular side into solid cab.
       if (green && zm > planes.zDoorRear) return L ? 'glass_door_fl' : 'glass_door_fr';
       if (green && planes.zRearDoorRear !== undefined && zm > planes.zRearDoorRear) return L ? 'glass_door_rl' : 'glass_door_rr';
-      if (green && zm < planes.zDoorRear - 0.04 && zm > Math.max(planes.zCabBack + 0.06, frame.zRoofRear)) return L ? 'glass_quarter_l' : 'glass_quarter_r';
+      const quarterAnchorZ = planes.zRearDoorRear ?? planes.zDoorRear;
+      if ((bodyKind === 'coupe' || bodyKind === 'minivan' || bodyKind === 'suv') && green && zm < quarterAnchorZ - 0.04 && zm > Math.max(planes.zCabBack + 0.04, frame.zRoofRear)) {
+        return L ? 'glass_quarter_l' : 'glass_quarter_r';
+      }
       if (doorBand && zm > planes.zDoorRear) return L ? 'door_fl' : 'door_fr';
       if (doorBand && planes.zRearDoorRear !== undefined && zm > planes.zRearDoorRear) return L ? 'door_rl' : 'door_rr';
       return 'cab';
     }
-    // Pickup bed is open on top: only the bed rails (outer) and tailgate/corners exist, no deck lid.
-    if (!outer) return null;
-    if (zm > planes.zTailCorner) return 'bed';
+    if (bodyKind === 'pickup') {
+      // Pickup bed is open on top: only the bed rails (outer) and tailgate/corners exist, no deck lid.
+      if (!outer) return null;
+      if (zm > planes.zTailCorner) return 'bed';
+      return L ? 'tail_corner_l' : 'tail_corner_r';
+    }
+    if (bodyKind === 'minivan' || bodyKind === 'suv') {
+      return outer ? 'rear_quarters' : 'liftgate';
+    }
+    // Coupe / Sedan trunk deck behind cabin
+    if (!outer) return 'trunk';
+    if (zm > planes.zTailCorner) return 'rear_quarters';
     return L ? 'tail_corner_l' : 'tail_corner_r';
   };
   for (let s = 0; s + 1 < stations.length; s++) {
@@ -409,7 +509,7 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
       else pushTri(ci, a, b, tag);
     }
   };
-  cap(0, 'tailgate', -1);
+  cap(0, bodyKind === 'minivan' || bodyKind === 'suv' ? 'liftgate' : 'tailgate', -1);
   cap(stations.length - 1, 'nose', 1);
 
   // Connected wheelhouse & sill apron: extrude inward from the exact bottom edge (idx[side][s][0]) to xWellIn.

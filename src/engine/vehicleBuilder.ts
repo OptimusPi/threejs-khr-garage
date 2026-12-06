@@ -2005,6 +2005,9 @@ export function buildProceduralVehicle(
   const isCoupe = spec.id === 'car-2door-trunk';
   const isSedan = spec.id === 'car-4door-trunk';
   const isMinivan = spec.id === 'minivan';
+  const isSuv = spec.id === 'suv-4door';
+  const hasRearRevoluteDoors = isSedan || isSuv;
+  const hasLiftgate = isMinivan || isSuv;
   const shutHalf = 0.003;
   const cabLenZ = Math.max(0.8, zCowl - zCabBack);
 
@@ -2012,9 +2015,11 @@ export function buildProceduralVehicle(
     ? zCowl - cabLenZ * 0.62
     : isSedan
       ? zCowl - cabLenZ * 0.44
-      : isMinivan
-        ? zCowl - cabLenZ * 0.30
-        : zCabBack + pillarW;
+      : isSuv
+        ? zCowl - cabLenZ * 0.34
+        : isMinivan
+          ? zCowl - cabLenZ * 0.30
+          : zCabBack + pillarW;
   const zDoorRear = THREE.MathUtils.clamp(rawFDoorRear, zCabBack + pillarW * 3, zCowl - 0.52);
   const zDoorRearTop = THREE.MathUtils.clamp(zDoorRear, zRoofRear + pillarW * 2.5, zRoofFront - pillarW * 2);
 
@@ -2027,10 +2032,12 @@ export function buildProceduralVehicle(
   const zRDoorFrontTop = zBPillarRearTop - shutHalf;
   const zRDoorRearBot = isSedan
     ? zCabBack + pillarW
-    : isMinivan
-      ? Math.max(zCabBack + 0.52, zRDoorFrontBot - cabLenZ * 0.36)
-      : zBPillarRearBot;
-  const zRDoorRearTop = isSedan || isMinivan
+    : isSuv
+      ? Math.max(zCabBack + 0.44, zRDoorFrontBot - cabLenZ * 0.32)
+      : isMinivan
+        ? Math.max(zCabBack + 0.52, zRDoorFrontBot - cabLenZ * 0.36)
+        : zBPillarRearBot;
+  const zRDoorRearTop = hasRearRevoluteDoors || isMinivan
     ? Math.min(zRDoorFrontTop - pillarW * 2, Math.max(zRDoorRearBot, zRoofRear + pillarW))
     : zBPillarRearTop;
 
@@ -2097,16 +2104,16 @@ export function buildProceduralVehicle(
 
   const bPillarFacesL: ShellFace[] = [
     [[xOut, beltY, zBPillarRearBot], [xRoofOut, roofY, zBPillarRearTop], [xRoofOut, roofY, zBPillarFrontTop], [xOut, beltY, zBPillarFrontBot]],
-    ...(isSedan || isMinivan
+    ...(hasRearRevoluteDoors || isMinivan
       ? buildSideSkinShapeFacesWithArches(zBPillarRearBot, zBPillarFrontBot, () => ySill, () => beltY, xOutAt, allArches, zRear, zFront)
       : []),
   ];
 
-  const cPillarStartBot = isSedan || isMinivan ? zRDoorRearBot - shutHalf : zBPillarRearBot;
-  const cPillarStartTop = isSedan || isMinivan ? zRDoorRearTop - shutHalf : zBPillarRearTop;
+  const cPillarStartBot = hasRearRevoluteDoors || isMinivan ? zRDoorRearBot - shutHalf : zBPillarRearBot;
+  const cPillarStartTop = hasRearRevoluteDoors || isMinivan ? zRDoorRearTop - shutHalf : zBPillarRearTop;
   let cabQuarterGlassL: ShellFace | null = null;
   let cPillarFacesL: ShellFace[] = [];
-  if ((isCoupe || isMinivan) && cPillarStartBot - zCabBack > pillarW * 2.2 && cPillarStartTop - zRoofRear > pillarW * 2.2) {
+  if ((isCoupe || isMinivan || isSuv) && cPillarStartBot - zCabBack > pillarW * 2.2 && cPillarStartTop - zRoofRear > pillarW * 2.2) {
     const qOuter: [Vec3, Vec3, Vec3, Vec3] = [
       [xOut, beltY, zCabBack],
       [xRoofOut, roofRearY, zRoofRear],
@@ -2263,7 +2270,7 @@ export function buildProceduralVehicle(
   chassisGroup.add(wsMesh);
   registerPart('windshield_glass', wsMesh, 11, [0, (beltY + roofY) * 0.5, (zCowl + zRoofFront) * 0.5]);
 
-  if (!isMinivan) {
+  if (!hasLiftgate) {
     const rearGlassMesh = buildQuadShellMesh('rear_cab_glass', [offsetFaceInward(rwSpec.glassFace, glassChannelInset)], glassT, glassMat, 'glass');
     chassisGroup.add(rearGlassMesh);
     registerPart('rear_cab_glass', rearGlassMesh, 8, [0, (beltY + roofY) * 0.5, (zCabBack + zRoofRear) * 0.5]);
@@ -2453,7 +2460,7 @@ export function buildProceduralVehicle(
     }
   }
 
-  if (isSedan) {
+  if (hasRearRevoluteDoors) {
     const rDoorSpecL = buildDoorWindowFrameQuadsL(zRDoorFrontBot, zRDoorFrontTop, zRDoorRearBot, zRDoorRearTop);
     const doorRearMat = mat('door_rear');
     for (const s of [1, -1] as const) {
@@ -2500,7 +2507,7 @@ export function buildProceduralVehicle(
         );
       }
     }
-  } else if (isMinivan) {
+  } else if (hasLiftgate) {
     const slideSpecL = buildDoorWindowFrameQuadsL(zRDoorFrontBot, zRDoorFrontTop, zRDoorRearBot, zRDoorRearTop);
     const doorSlideMat = mat('door_slide');
     const slideTravel = r3(Math.max(0.55, (zRDoorFrontBot - zRDoorRearBot) * 0.88));
@@ -2643,7 +2650,7 @@ export function buildProceduralVehicle(
       kind: 'revolute', axis: [1, 0, 0],
       limits: [-1.57, 0], stiffness: 55, damping: 10, massKg: 20, breakawayImpulseNs: 2200,
     });
-  } else if (isMinivan) {
+  } else if (hasLiftgate) {
     const liftgatePiv: Vec3 = [0, roofY, zRoofRear];
     const liftgateLowerFaces: ShellFace[] = [
       [

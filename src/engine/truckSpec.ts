@@ -9,8 +9,11 @@
  *   - Spec heights below are meters above ground contact before crown-shift.
  */
 
+export type HullBodyKind = 'pickup' | 'coupe' | 'sedan' | 'minivan' | 'suv';
+
 export interface TruckSpec {
-  id: 'pickup-2door' | 'pickup-ext-cab';
+  id: 'pickup-2door' | 'pickup-ext-cab' | 'car-2door-trunk' | 'car-4door-trunk' | 'minivan' | 'suv-4door';
+  bodyKind?: HullBodyKind;
   label: string;
   shortLabel: string;
 
@@ -124,7 +127,7 @@ export function computeTruckSlicePlanes(spec: TruckSpec): TruckSlicePlanes {
     ? Math.max(zCabBack + 0.16, zDoorRear - spec.cabLenM * (spec.rearDoorLenFractionOfCab ?? 0.26))
     : undefined;
   const zRear = -halfLen;
-  const zTailCorner = zRear + spec.tailCornerLenM;
+  const zTailCorner = Math.max(zRear + 0.05, Math.min(zCabBack - 0.03, zRear + spec.tailCornerLenM));
   const xSeam = Math.max(0.28, spec.widthM * 0.5 - spec.hoodSeamInsetM);
 
   return {
