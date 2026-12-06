@@ -1,14 +1,14 @@
-import type { BuiltBodyRig } from '@khr3/kolmo';
+import type { BuiltBodyRig } from './engine/seatedDriver';
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { disposeKhrBundle, type KhrAssetBundle } from '@khr3/core';
 import { Car, Code2, Scissors, Upload } from 'lucide-react';
-import type { ExportForwardAxis, GarageMode, GlbValidationReport, PartOffsetMap, VehicleLoadout, VehicleSemanticRole } from '@khr3/kolmo';
-import { DEFAULT_LOADOUT } from '@khr3/kolmo';
+import type { ExportForwardAxis, GarageMode, GlbValidationReport, PartOffsetMap, VehicleLoadout, VehicleSemanticRole } from './engine/vehicleSpecs';
+import { DEFAULT_LOADOUT } from './engine/vehicleSpecs';
 import { disposeObjectTree } from './engine/massInertia';
 import type { EvoFollowSlot } from './engine/cameraMath';
-import { buildProceduralVehicle, type BuiltVehicleRig } from '@khr3/kolmo';
-import { exportVehicleGlb, exportStandaloneShapeGlb } from '@khr3/kolmo';
+import { buildProceduralVehicle, type BuiltVehicleRig } from './engine/vehicleBuilder';
+import { exportVehicleGlb, exportStandaloneShapeGlb } from './engine/glbExporter';
 import { installKolmoGarageWebMcp } from './engine/webMcp';
 const CadShapeModal = React.lazy(() => import('./components/CadShapeModal').then((m) => ({ default: m.CadShapeModal })));
 const TuneLutModal = React.lazy(() => import('./components/TuneLutModal').then((m) => ({ default: m.TuneLutModal })));
@@ -24,19 +24,22 @@ import { compileTracedShellToVehicleRig, RING_SEQUENCE } from './engine/shellTra
 import { GarageScene, type PaintToolMode } from './components/GarageScene';
 import { GarageHeader } from './components/GarageHeader';
 import { GarageBuildDock } from './components/GarageBuildDock';
-import { TraceDock } from './components/TraceDock';
+const TraceDock = React.lazy(() => import('./components/TraceDock').then((m) => ({ default: m.TraceDock })));
 import type { TestPadGravityId } from './components/TestPadSceneLayer';
 import type { TestWorldId } from './worlds/speedway/worldMath';
-import { TestPadDock, type TestVehicleSource } from './components/TestPadDock';
-import { TestPadTouchControls } from './components/TestPadTouchControls';
-import { ImportGateModal, type ImportGateModalConfig } from './components/ImportGateModal';
-import { PaintDock } from './components/PaintDock';
-import { EvolutionDock } from './components/EvolutionDock';
-import { EvolutionHudOverlay } from './components/EvolutionHudOverlay';
+import type { TestVehicleSource } from './components/TestPadDock';
+const TestPadDock = React.lazy(() => import('./components/TestPadDock').then((m) => ({ default: m.TestPadDock })));
+const TestPadTouchControls = React.lazy(() => import('./components/TestPadTouchControls').then((m) => ({ default: m.TestPadTouchControls })));
+import type { ImportGateModalConfig } from './components/ImportGateModal';
+const ImportGateModal = React.lazy(() => import('./components/ImportGateModal').then((m) => ({ default: m.ImportGateModal })));
+const PaintDock = React.lazy(() => import('./components/PaintDock').then((m) => ({ default: m.PaintDock })));
+const EvolutionDock = React.lazy(() => import('./components/EvolutionDock').then((m) => ({ default: m.EvolutionDock })));
+const EvolutionHudOverlay = React.lazy(() => import('./components/EvolutionHudOverlay').then((m) => ({ default: m.EvolutionHudOverlay })));
+import { loadSavedGarageProject, parseGarageProject, saveGarageProject, serializeGarageProject } from './engine/garageProject';
 import { EvoRoomClient } from './engine/evoClient';
 import { dailyCourseSeed } from './engine/evoGenetics';
 import { EVO_POP_SIZE, type CarEvalResult, type RoomSnapshot } from './engine/evoProtocol';
-import { formatKolmogorovGene, packKolmogorovGene, parseKolmogorovGene, unpackKolmogorovGene } from '@khr3/kolmo';
+import { formatKolmogorovGene, packKolmogorovGene, parseKolmogorovGene, unpackKolmogorovGene } from './engine/vehicleBlueprint';
 import { useGarageShortcuts } from './hooks/useGarageShortcuts';
 import { useTraceController } from './hooks/useTraceController';
 
@@ -54,20 +57,22 @@ function downloadBuffer(buffer: ArrayBuffer, fileName: string): void {
 function initialUrlParams(): {
   mode: GarageMode;
   loadout: VehicleLoadout;
+  hasUrlOverride: boolean;
   roomMode: 'solo' | 'daily';
   roomId: string;
 } {
   const dailyRoom = 'daily';
   const defaultSolo = `solo-${Math.random().toString(36).slice(2, 8)}`;
   if (typeof window === 'undefined') {
-    return { mode: 'build', loadout: DEFAULT_LOADOUT, roomMode: 'solo', roomId: defaultSolo };
+    return { mode: 'build', loadout: DEFAULT_LOADOUT, hasUrlOverride: false, roomMode: 'solo', roomId: defaultSolo };
   }
   const sp = new URLSearchParams(window.location.search);
   const gMatch = window.location.pathname.match(/^\/g\/([^/]+)/);
   const rawToken = (gMatch ? gMatch[1] : null) ?? sp.get('gene') ?? sp.get('preset');
   const rawTune = sp.get('tune');
+  const hasUrlOverride = Boolean(rawToken || rawTune);
   const loadout =
-    rawToken || rawTune
+    hasUrlOverride
       ? resolveLoadoutFromUrlToken(rawToken, rawTune).loadout
       : DEFAULT_LOADOUT;
   const rawMode = sp.get('mode');
@@ -77,13 +82,14 @@ function initialUrlParams(): {
       : 'build';
   const rawRoom = sp.get('room')?.trim();
   if (rawRoom === dailyRoom) {
-    return { mode, loadout, roomMode: 'daily', roomId: dailyRoom };
+    return { mode, loadout, hasUrlOverride, roomMode: 'daily', roomId: dailyRoom };
   }
-  return { mode, loadout, roomMode: 'solo', roomId: rawRoom || defaultSolo };
+  return { mode, loadout, hasUrlOverride, roomMode: 'solo', roomId: rawRoom || defaultSolo };
 }
 
 export default function App() {
   const initUrl = useMemo(() => initialUrlParams(), []);
+  const savedProject = useMemo(() => (initUrl.hasUrlOverride ? null : loadSavedGarageProject()), [initUrl.hasUrlOverride]);
   const [mode, setMode] = useState<GarageMode>(initUrl.mode);
   const [testSource, setTestSource] = useState<TestVehicleSource>('procedural');
   const [nativeKhrCar, setNativeKhrCar] = useState<{ bundle: KhrAssetBundle; rawBuffer: ArrayBuffer; fileName: string } | null>(null);
@@ -99,11 +105,11 @@ export default function App() {
     () => ({ headerRef: evoHudHeaderRef, leaderRef: evoHudLeaderRef, standingsRef: evoHudStandingsRef }),
     [],
   );
-  const [dcStyle, setDcStyle] = useState(false);
+  const [kolmoStyle, setKolmoStyle] = useState<boolean>(() => savedProject?.kolmoStyle ?? false);
   const [shapeCadOpen, setShapeCadOpen] = useState(false);
   const [tuneLutOpen, setTuneLutOpen] = useState(false);
-  const [gravityId, setGravityId] = useState<TestPadGravityId>('earth');
-  const [worldId, setWorldId] = useState<TestWorldId>('c12-city');
+  const [gravityId, setGravityId] = useState<TestPadGravityId>(() => savedProject?.gravityId ?? 'earth');
+  const [worldId, setWorldId] = useState<TestWorldId>(() => savedProject?.worldId ?? 'c12-city');
   const [padSlowMo, setPadSlowMo] = useState(false), [padPaused, setPadPaused] = useState(false), [ecctrlDebug, setEcctrlDebug] = useState(false);
   const [driver, setDriver] = useState<BuiltBodyRig | null>(null);
   const driverRequest = useRef(0);
@@ -112,9 +118,9 @@ export default function App() {
   async function loadDriver(file: File) {
     const request = ++driverRequest.current;
     try {
-      const { importBodyAsset } = await import('@khr3/kolmo');
+      const { importBodyAsset } = await import('./engine/seatedDriver');
       const body = await importBodyAsset(file.name, await file.arrayBuffer(), {
-        heightM: 1.72, totalMassKg: 72, shoulderScale: 1, limbThickness: 1, use2DofGimbals: false,
+        heightM: 1.72,
       });
       if (request !== driverRequest.current) { body.dispose(); return; }
       if (!body.bones.hips) { body.dispose(); throw new Error('Humanoid hips missing'); }
@@ -124,7 +130,7 @@ export default function App() {
       if (request === driverRequest.current) setStatusMessage('Driver import error: ' + String(error));
     }
   }
-  const [groundLoadout, setGroundLoadout] = useState<VehicleLoadout>(initUrl.loadout);
+  const [groundLoadout, setGroundLoadout] = useState<VehicleLoadout>(() => savedProject?.loadout ?? initUrl.loadout);
 
   // Evolution Arena state
   const [evoRoomMode, setEvoRoomMode] = useState<'solo' | 'daily'>(initUrl.roomMode);
@@ -141,7 +147,7 @@ export default function App() {
   const [evoDesiredSeed, setEvoDesiredSeed] = useState(() => dailyCourseSeed().courseSeed);
   const evoClientRef = useRef<EvoRoomClient | null>(null);
   const pendingArenaSpliceRef = useRef<string | null>(null);
-  const [groundOffsets, setGroundOffsets] = useState<PartOffsetMap>({});
+  const [groundOffsets, setGroundOffsets] = useState<PartOffsetMap>(() => savedProject?.partOffsets ?? {});
   const [selectedPartName, setSelectedPartName] = useState<string | null>(null);
   const [doorsOpen, setDoorsOpen] = useState(false), [windowsOpen, setWindowsOpen] = useState(false), [flipped, setFlipped] = useState(false), [xray, setXray] = useState(false);
   const [showPhysicsOverlays, setShowPhysicsOverlays] = useState(false), [showIkDots, setShowIkDots] = useState(false);
@@ -157,7 +163,17 @@ export default function App() {
     window.addEventListener('resize', sync);
     return () => window.removeEventListener('resize', sync);
   }, []);
-  const [forwardAxis, setForwardAxis] = useState<ExportForwardAxis>('+Z');
+  const [forwardAxis, setForwardAxis] = useState<ExportForwardAxis>(() => savedProject?.forwardAxis ?? '+Z');
+  useEffect(() => {
+    saveGarageProject({
+      loadout: groundLoadout,
+      partOffsets: groundOffsets,
+      kolmoStyle,
+      forwardAxis,
+      worldId,
+      gravityId,
+    });
+  }, [groundLoadout, groundOffsets, kolmoStyle, forwardAxis, worldId, gravityId]);
   const [exporting, setExporting] = useState(false);
   const [lastValidation, setLastValidation] = useState<GlbValidationReport | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null), [dragOver, setDragOver] = useState(false);
@@ -357,6 +373,42 @@ export default function App() {
       setStatusMessage(`Clipboard denied. Share URL: ${fullUrl}`);
     }
   }, [mode, bestChampionGeneHex, buildGeneHex, groundLoadout.tune, evoRoomMode]);
+
+  const handleSaveProject = useCallback(() => {
+    const projectPayload = {
+      loadout: groundLoadout,
+      partOffsets: groundOffsets,
+      kolmoStyle,
+      forwardAxis,
+      worldId,
+      gravityId,
+    };
+    saveGarageProject(projectPayload);
+    const json = serializeGarageProject(projectPayload);
+    const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${groundLoadout.archetype}.kolmo-garage.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setStatusMessage(`Saved ${groundLoadout.archetype}.kolmo-garage.json`);
+  }, [groundLoadout, groundOffsets, kolmoStyle, forwardAxis, worldId, gravityId]);
+
+  const handleLoadProject = useCallback(async (file: File) => {
+    try {
+      const parsed = parseGarageProject(await file.text());
+      setGroundLoadout(parsed.loadout);
+      setGroundOffsets(parsed.partOffsets);
+      setKolmoStyle(parsed.kolmoStyle);
+      setForwardAxis(parsed.forwardAxis);
+      setWorldId(parsed.worldId);
+      setGravityId(parsed.gravityId);
+      saveGarageProject(parsed);
+      setStatusMessage(`Loaded project ${file.name} (${parsed.loadout.archetype})`);
+    } catch (err) {
+      setStatusMessage(`Project load error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, []);
 
   const clearPendingNativeKhr = useCallback(() => {
     const pending = pendingNativeKhrRef.current;
@@ -597,7 +649,7 @@ export default function App() {
       onDragLeave={() => { dragDepthRef.current = Math.max(0, dragDepthRef.current - 1); if (dragDepthRef.current === 0) setDragOver(false); }}
       onDrop={(e) => { e.preventDefault(); dragDepthRef.current = 0; setDragOver(false); const f = e.dataTransfer.files?.[0]; if (f) handleUploadFile(f, mode === 'trace' ? 'trace' : mode === 'test' ? 'test' : 'paint'); }}
     >
-      <GarageHeader mode={mode} dcStyle={dcStyle} forwardAxis={forwardAxis} exporting={exporting} lastValidation={lastValidation} onSetMode={(m) => { setMode(m); if (m === 'trace' && !trace.guide) trace.useProceduralAsGuide(); }} onToggleDcStyle={() => setDcStyle((v) => !v)} onSetForwardAxis={setForwardAxis} onShareUrl={handleShareEntryUrl} onExportGlb={handleExportGlb} />
+      <GarageHeader mode={mode} kolmoStyle={kolmoStyle} forwardAxis={forwardAxis} exporting={exporting} lastValidation={lastValidation} onSetMode={(m) => { setMode(m); if (m === 'trace' && !trace.guide) trace.useProceduralAsGuide(); }} onToggleKolmoStyle={() => setKolmoStyle((v) => !v)} onSetForwardAxis={setForwardAxis} onShareUrl={handleShareEntryUrl} onSaveProject={handleSaveProject} onLoadProject={handleLoadProject} onExportGlb={handleExportGlb} />
 
       <div className="relative flex-1 min-h-0 flex">
         {statusMessage && (
@@ -623,7 +675,7 @@ export default function App() {
           {driver && <button onClick={() => { driverRequest.current++; setDriver(null); }}>Remove driver</button>}
         </div>}
         <GarageScene driver={driver}
-          dcStyle={dcStyle} testTelemetryRef={testTelemetryRef} mode={mode} archetype={groundLoadout.archetype} rig={rig} testRig={activeTestRig}
+          kolmoStyle={kolmoStyle} partOffsets={groundOffsets} testTelemetryRef={testTelemetryRef} mode={mode} archetype={groundLoadout.archetype} rig={rig} testRig={activeTestRig}
           nativeTestBundle={testSource === 'native_khr' ? nativeKhrCar?.bundle ?? null : null}
           paintSession={paintSessionRef.current} paintVersion={paintVersion} paintWireframe={paintWireframe} doorsOpen={doorsOpen} windowsOpen={windowsOpen} flipped={flipped} xray={xray}
           showPhysicsOverlays={showPhysicsOverlays} showIkDots={showIkDots} steerSweep={steerSweep} throttlePulse={throttlePulse}
@@ -647,28 +699,30 @@ export default function App() {
                   breedNowNonce: evoBreedNowNonce,
                   telemetryRef: evoTelemetryRef,
                   hudRefs: evoHudRefs,
-                  dcStyle,
+                  kolmoStyle,
                   onHeatComplete: handleEvoHeatComplete,
                 }
               : undefined
           }
         />
 
-        {mode === 'evolve' && (
-          <EvolutionHudOverlay
-            snapshot={evoSnapshot}
-            backendMode={evoBackendMode}
-            followSlot={evoFollowSlot}
-            hudRefs={evoHudRefs}
-            onFollowSlot={setEvoFollowSlot}
-            onLoadGeneToBuild={handleLoadGeneToBuild}
-            onDriveGeneInTest={handleDriveGeneInTest}
-          />
-        )}
+        <Suspense fallback={null}>
+          {mode === 'evolve' && (
+            <EvolutionHudOverlay
+              snapshot={evoSnapshot}
+              backendMode={evoBackendMode}
+              followSlot={evoFollowSlot}
+              hudRefs={evoHudRefs}
+              onFollowSlot={setEvoFollowSlot}
+              onLoadGeneToBuild={handleLoadGeneToBuild}
+              onDriveGeneInTest={handleDriveGeneInTest}
+            />
+          )}
 
-        {mode === 'test' && touchControlsOn && (
-          <TestPadTouchControls doorsOpen={doorsOpen} windowsOpen={windowsOpen} onToggleDoors={toggleDoors} onToggleWindows={toggleWindows} onFireSlug={() => setFireSlugNonce((n) => n + 1)} onResetPad={() => setResetPadNonce((n) => n + 1)} />
-        )}
+          {mode === 'test' && touchControlsOn && (
+            <TestPadTouchControls doorsOpen={doorsOpen} windowsOpen={windowsOpen} onToggleDoors={toggleDoors} onToggleWindows={toggleWindows} onFireSlug={() => setFireSlugNonce((n) => n + 1)} onResetPad={() => setResetPadNonce((n) => n + 1)} />
+          )}
+        </Suspense>
 
         {mode === 'trace' && (
           <div className="absolute top-[max(0.625rem,env(safe-area-inset-top))] left-[max(0.625rem,env(safe-area-inset-left))] max-w-[calc(100%-1.25rem)] z-10 pointer-events-none flex items-center gap-2 px-2.5 py-1 rounded-xs bg-[var(--surface-dock)]/95 border border-[var(--border-hairline)] text-[11px]">
@@ -708,150 +762,152 @@ export default function App() {
         <GarageBuildDock {...sharedBuildProps} loadout={groundLoadout} onUpdateLoadout={(patch) => setGroundLoadout((prev) => ({ ...prev, ...patch }))} onResetOffsets={() => { setGroundOffsets({}); setSelectedPartName(null); }} onOpenShapeCad={() => setShapeCadOpen(true)} onOpenTuneLut={() => setTuneLutOpen(true)} />
       )}
 
-      {mode === 'trace' && (
-        <TraceDock
-          hasGuide={Boolean(trace.guide)} traceState={trace.traceState} stepIdx={trace.stepIdx} wallThicknessCm={trace.wallThicknessCm}
-          ghostOpacity={trace.ghostOpacity} doorsOpen={doorsOpen} dockCollapsed={dockCollapsed}
-          onSelectStep={trace.setStepIdx} onSealCurrentPanel={trace.sealCurrentPanel} onCycleSharedEdge={trace.cycleEdge}
-          onUndoDraftDot={trace.popDraftDot} onClearDraft={trace.clearDraft} onResetAll={trace.resetAll}
-          onSetWallThicknessCm={trace.setWallThicknessCm} onSetGhostOpacity={trace.updateGhostOpacity}
-          onToggleDoors={toggleDoors} onToggleDock={() => setDockCollapsed((v) => !v)}
-          onUploadGuideGlb={(f) => handleUploadFile(f, 'trace')} onUseProceduralAsGuide={trace.useProceduralAsGuide}
-          onOpenStarterGate={() => openStarterGate('trace')}
-          onTestDrive={() => { setTestSource('traced'); setMode('test'); }}
-        />
-      )}
+      <Suspense fallback={null}>
+        {mode === 'trace' && (
+          <TraceDock
+            hasGuide={Boolean(trace.guide)} traceState={trace.traceState} stepIdx={trace.stepIdx} wallThicknessCm={trace.wallThicknessCm}
+            ghostOpacity={trace.ghostOpacity} doorsOpen={doorsOpen} dockCollapsed={dockCollapsed}
+            onSelectStep={trace.setStepIdx} onSealCurrentPanel={trace.sealCurrentPanel} onCycleSharedEdge={trace.cycleEdge}
+            onUndoDraftDot={trace.popDraftDot} onClearDraft={trace.clearDraft} onResetAll={trace.resetAll}
+            onSetWallThicknessCm={trace.setWallThicknessCm} onSetGhostOpacity={trace.updateGhostOpacity}
+            onToggleDoors={toggleDoors} onToggleDock={() => setDockCollapsed((v) => !v)}
+            onUploadGuideGlb={(f) => handleUploadFile(f, 'trace')} onUseProceduralAsGuide={trace.useProceduralAsGuide}
+            onOpenStarterGate={() => openStarterGate('trace')}
+            onTestDrive={() => { setTestSource('traced'); setMode('test'); }}
+          />
+        )}
 
-      {mode === 'paint' && (
-        <PaintDock
-          parts={paintParts} activePartId={activePaintPartId} paintTool={paintTool} paintWireframe={paintWireframe} brushThrough={brushThrough} doorsOpen={doorsOpen}
-          displayMode={paintSessionRef.current?.displayMode ?? 'segments'} brushRadiusM={brushRadiusM}
-          canUndo={(paintSessionRef.current?.undoStack.length ?? 0) > 0} canRedo={(paintSessionRef.current?.redoStack.length ?? 0) > 0}
-          boundsSizeM={paintSessionRef.current?.boundsSizeM ?? null} totalTris={paintSessionRef.current?.triCount ?? 0} dockCollapsed={dockCollapsed}
-          onSelectPartId={setActivePaintPartId}
-          onQuickSelectTarget={handleQuickSelectTarget}
-          onToggleVisibility={(id, isolate) => {
-            const s = paintSessionRef.current;
-            if (!s) return;
-            if (isolate) { isolatePaintPart(s, id); setPaintVersion((v) => v + 1); return; }
-            const p = s.parts.get(id);
-            if (p) { p.visible = !p.visible; syncPaintColors(s); setPaintVersion((v) => v + 1); }
-          }}
-          onToggleLock={(id) => { const s = paintSessionRef.current; const p = s?.parts.get(id); if (p) { p.locked = !p.locked; setPaintVersion((v) => v + 1); } }}
-          onChangePartRole={(id, role: VehicleSemanticRole) => { const s = paintSessionRef.current; const p = s?.parts.get(id); if (s && p) { p.role = role; syncPaintColors(s); setPaintVersion((v) => v + 1); } }}
-          onAddNewPart={() => {
-            const s = paintSessionRef.current; if (!s) return;
-            const id = s.nextPartId++;
-            const colorHex = pickDistinctPartColor(Array.from(s.parts.values()).map((p) => p.colorHex), id);
-            s.parts.set(id, { id, name: `part_${id}`, role: 'static_part', colorHex, visible: true, locked: false, triCount: 0 });
-            setActivePaintPartId(id); setPaintVersion((v) => v + 1);
-          }}
-          onMergeParts={(ids) => { const s = paintSessionRef.current; if (!s || ids.length < 2) return; mergePaintParts(s, ids, ids[0]); setActivePaintPartId(ids[0]); setPaintVersion((v) => v + 1); }}
-          onSetTool={(t) => { setDoorsOpen(false); setPaintTool(t); }}
-          onToggleWireframe={() => setPaintWireframe((v) => !v)}
-          onToggleBrushThrough={() => setBrushThrough((v) => !v)}
-          onToggleDoors={toggleDoors}
-          onToggleDisplayMode={() => {
-            const s = paintSessionRef.current; if (!s) return;
-            setPaintDisplayMode(s, s.displayMode === 'original' ? 'segments' : 'original');
-            setPaintVersion((v) => v + 1);
-          }}
-          onSetBrushRadius={setBrushRadiusM}
-          onAutoCut={() => {
-            const s = paintSessionRef.current; if (!s) return;
-            setDoorsOpen(false);
-            const { wheelCount } = autoSegmentUncutVehicle(s);
-            setPaintVersion((v) => v + 1);
-            setStatusMessage(`Auto-cut ${wheelCount} wheels + chassis`);
-          }}
-          onRotateY={(deg) => {
-            const s = paintSessionRef.current; if (!s) return;
-            setDoorsOpen(false);
-            rotatePaintSession(s, 0, deg, 0);
-            setPaintVersion((v) => v + 1);
-          }}
-          tune={paintSessionRef.current?.tune}
-          onOpenTuneLut={() => setTuneLutOpen(true)}
-          onTestDrive={() => {
-            const s = paintSessionRef.current;
-            if (!s) return;
-            setDoorsOpen(false);
-            const hasRotor = Array.from(s.parts.values()).some((p) => p.visible && p.triCount > 0 && (p.role === 'wheel' || p.role === 'thruster'));
-            if (!hasRotor) {
-              autoSegmentUncutVehicle(s);
+        {mode === 'paint' && (
+          <PaintDock
+            parts={paintParts} activePartId={activePaintPartId} paintTool={paintTool} paintWireframe={paintWireframe} brushThrough={brushThrough} doorsOpen={doorsOpen}
+            displayMode={paintSessionRef.current?.displayMode ?? 'segments'} brushRadiusM={brushRadiusM}
+            canUndo={(paintSessionRef.current?.undoStack.length ?? 0) > 0} canRedo={(paintSessionRef.current?.redoStack.length ?? 0) > 0}
+            boundsSizeM={paintSessionRef.current?.boundsSizeM ?? null} totalTris={paintSessionRef.current?.triCount ?? 0} dockCollapsed={dockCollapsed}
+            onSelectPartId={setActivePaintPartId}
+            onQuickSelectTarget={handleQuickSelectTarget}
+            onToggleVisibility={(id, isolate) => {
+              const s = paintSessionRef.current;
+              if (!s) return;
+              if (isolate) { isolatePaintPart(s, id); setPaintVersion((v) => v + 1); return; }
+              const p = s.parts.get(id);
+              if (p) { p.visible = !p.visible; syncPaintColors(s); setPaintVersion((v) => v + 1); }
+            }}
+            onToggleLock={(id) => { const s = paintSessionRef.current; const p = s?.parts.get(id); if (p) { p.locked = !p.locked; setPaintVersion((v) => v + 1); } }}
+            onChangePartRole={(id, role: VehicleSemanticRole) => { const s = paintSessionRef.current; const p = s?.parts.get(id); if (s && p) { p.role = role; syncPaintColors(s); setPaintVersion((v) => v + 1); } }}
+            onAddNewPart={() => {
+              const s = paintSessionRef.current; if (!s) return;
+              const id = s.nextPartId++;
+              const colorHex = pickDistinctPartColor(Array.from(s.parts.values()).map((p) => p.colorHex), id);
+              s.parts.set(id, { id, name: `part_${id}`, role: 'static_part', colorHex, visible: true, locked: false, triCount: 0 });
+              setActivePaintPartId(id); setPaintVersion((v) => v + 1);
+            }}
+            onMergeParts={(ids) => { const s = paintSessionRef.current; if (!s || ids.length < 2) return; mergePaintParts(s, ids, ids[0]); setActivePaintPartId(ids[0]); setPaintVersion((v) => v + 1); }}
+            onSetTool={(t) => { setDoorsOpen(false); setPaintTool(t); }}
+            onToggleWireframe={() => setPaintWireframe((v) => !v)}
+            onToggleBrushThrough={() => setBrushThrough((v) => !v)}
+            onToggleDoors={toggleDoors}
+            onToggleDisplayMode={() => {
+              const s = paintSessionRef.current; if (!s) return;
+              setPaintDisplayMode(s, s.displayMode === 'original' ? 'segments' : 'original');
               setPaintVersion((v) => v + 1);
-            }
-            setTestSource('imported');
-            setMode('test');
-          }}
-          onUndo={() => { if (paintSessionRef.current && undoPaint(paintSessionRef.current)) setPaintVersion((v) => v + 1); }}
-          onRedo={() => { if (paintSessionRef.current && redoPaint(paintSessionRef.current)) setPaintVersion((v) => v + 1); }}
-          onToggleDock={() => setDockCollapsed((v) => !v)} onUploadFile={(f) => handleUploadFile(f, 'paint')}
-          onLoadProceduralIntoPainter={loadProceduralIntoPainter} onLoadUncutIntoPainter={loadUncutIntoPainter} onOpenStarterGate={() => openStarterGate('paint')}
-        />
-      )}
+            }}
+            onSetBrushRadius={setBrushRadiusM}
+            onAutoCut={() => {
+              const s = paintSessionRef.current; if (!s) return;
+              setDoorsOpen(false);
+              const { wheelCount } = autoSegmentUncutVehicle(s);
+              setPaintVersion((v) => v + 1);
+              setStatusMessage(`Auto-cut ${wheelCount} wheels + chassis`);
+            }}
+            onRotateY={(deg) => {
+              const s = paintSessionRef.current; if (!s) return;
+              setDoorsOpen(false);
+              rotatePaintSession(s, 0, deg, 0);
+              setPaintVersion((v) => v + 1);
+            }}
+            tune={paintSessionRef.current?.tune}
+            onOpenTuneLut={() => setTuneLutOpen(true)}
+            onTestDrive={() => {
+              const s = paintSessionRef.current;
+              if (!s) return;
+              setDoorsOpen(false);
+              const hasRotor = Array.from(s.parts.values()).some((p) => p.visible && p.triCount > 0 && (p.role === 'wheel' || p.role === 'thruster'));
+              if (!hasRotor) {
+                autoSegmentUncutVehicle(s);
+                setPaintVersion((v) => v + 1);
+              }
+              setTestSource('imported');
+              setMode('test');
+            }}
+            onUndo={() => { if (paintSessionRef.current && undoPaint(paintSessionRef.current)) setPaintVersion((v) => v + 1); }}
+            onRedo={() => { if (paintSessionRef.current && redoPaint(paintSessionRef.current)) setPaintVersion((v) => v + 1); }}
+            onToggleDock={() => setDockCollapsed((v) => !v)} onUploadFile={(f) => handleUploadFile(f, 'paint')}
+            onLoadProceduralIntoPainter={loadProceduralIntoPainter} onLoadUncutIntoPainter={loadUncutIntoPainter} onOpenStarterGate={() => openStarterGate('paint')}
+          />
+        )}
 
-      {mode === 'test' && (
-        <TestPadDock
-          telemetryRef={testTelemetryRef} doorsOpen={doorsOpen} windowsOpen={windowsOpen} dockCollapsed={dockCollapsed} touchControlsOn={touchControlsOn}
-          hasNativeKhrCar={Boolean(nativeKhrCar)} hasImportedCar={paintParts.length > 0} hasTracedCar={trace.traceState.panels.length > 0}
-          testSource={testSource} onSetTestSource={setTestSource}
-          gravityId={gravityId} worldId={worldId} onSetWorld={setWorldId} onSetGravity={setGravityId} slowMo={padSlowMo} onToggleSlowMo={() => setPadSlowMo((v) => !v)}
-          paused={padPaused} onTogglePause={() => setPadPaused((v) => !v)} ecctrlDebug={ecctrlDebug} onToggleEcctrlDebug={() => setEcctrlDebug((v) => !v)}
-          onToggleDoors={toggleDoors} onToggleWindows={toggleWindows} onFireSlug={() => setFireSlugNonce((n) => n + 1)}
-          onResetPad={() => setResetPadNonce((n) => n + 1)} onToggleDock={() => setDockCollapsed((v) => !v)}
-          onToggleTouchControls={() => { manualTouchRef.current = true; setTouchControlsOn((v) => !v); }}
-        />
-      )}
+        {mode === 'test' && (
+          <TestPadDock
+            telemetryRef={testTelemetryRef} doorsOpen={doorsOpen} windowsOpen={windowsOpen} dockCollapsed={dockCollapsed} touchControlsOn={touchControlsOn}
+            hasNativeKhrCar={Boolean(nativeKhrCar)} hasImportedCar={paintParts.length > 0} hasTracedCar={trace.traceState.panels.length > 0}
+            testSource={testSource} onSetTestSource={setTestSource}
+            gravityId={gravityId} worldId={worldId} onSetWorld={setWorldId} onSetGravity={setGravityId} slowMo={padSlowMo} onToggleSlowMo={() => setPadSlowMo((v) => !v)}
+            paused={padPaused} onTogglePause={() => setPadPaused((v) => !v)} ecctrlDebug={ecctrlDebug} onToggleEcctrlDebug={() => setEcctrlDebug((v) => !v)}
+            onToggleDoors={toggleDoors} onToggleWindows={toggleWindows} onFireSlug={() => setFireSlugNonce((n) => n + 1)}
+            onResetPad={() => setResetPadNonce((n) => n + 1)} onToggleDock={() => setDockCollapsed((v) => !v)}
+            onToggleTouchControls={() => { manualTouchRef.current = true; setTouchControlsOn((v) => !v); }}
+          />
+        )}
 
-      {mode === 'evolve' && (
-        <EvolutionDock
-          roomMode={evoRoomMode}
-          snapshot={evoSnapshot}
-          paused={evoPaused}
-          slowMo={evoSlowMo}
-          dockCollapsed={dockCollapsed}
-          buildGeneHex={buildGeneHex}
-          followSlot={evoFollowSlot}
-          telemetryRef={evoTelemetryRef}
-          onSetRoomMode={setEvoRoomMode}
-          onTogglePause={() => setEvoPaused((v) => !v)}
-          onSkipHeat={() => setEvoSkipHeatNonce((n) => n + 1)}
-          onBreedNow={() => setEvoBreedNowNonce((n) => n + 1)}
-          onToggleSlowMo={() => setEvoSlowMo((v) => !v)}
-          onCycleFocus={() => {
-            const count = evoSnapshot?.genes.length ?? EVO_POP_SIZE;
-            setEvoFollowSlot((prev) =>
-              prev === 'leader'
-                ? 0
-                : prev === null
-                  ? 'leader'
-                  : prev + 1 >= count
-                    ? null
-                    : prev + 1,
-            );
-          }}
-          onSpliceBuildCar={() => {
-            evoClientRef.current?.injectGene(buildGeneHex);
-          }}
-          onEditBest={() => handleLoadGeneToBuild(bestChampionGeneHex)}
-          onDriveBest={() => handleDriveGeneInTest(bestChampionGeneHex)}
-          onChangePopSize={(popSize) => {
-            setEvoDesiredPopSize(popSize);
-            evoClientRef.current?.patchConfig({ popSize });
-          }}
-          onChangeMutationRate={(mutationRate) => {
-            setEvoDesiredMutRate(mutationRate);
-            evoClientRef.current?.patchConfig({ mutationRate });
-          }}
-          onChangeCourseSeed={(courseSeed) => {
-            setEvoDesiredSeed(courseSeed);
-            evoClientRef.current?.patchConfig({ courseSeed });
-          }}
-          onResetRoom={() => evoClientRef.current?.patchConfig({ reset: true })}
-          onToggleDock={() => setDockCollapsed((v) => !v)}
-        />
-      )}
+        {mode === 'evolve' && (
+          <EvolutionDock
+            roomMode={evoRoomMode}
+            snapshot={evoSnapshot}
+            paused={evoPaused}
+            slowMo={evoSlowMo}
+            dockCollapsed={dockCollapsed}
+            buildGeneHex={buildGeneHex}
+            followSlot={evoFollowSlot}
+            telemetryRef={evoTelemetryRef}
+            onSetRoomMode={setEvoRoomMode}
+            onTogglePause={() => setEvoPaused((v) => !v)}
+            onSkipHeat={() => setEvoSkipHeatNonce((n) => n + 1)}
+            onBreedNow={() => setEvoBreedNowNonce((n) => n + 1)}
+            onToggleSlowMo={() => setEvoSlowMo((v) => !v)}
+            onCycleFocus={() => {
+              const count = evoSnapshot?.genes.length ?? EVO_POP_SIZE;
+              setEvoFollowSlot((prev) =>
+                prev === 'leader'
+                  ? 0
+                  : prev === null
+                    ? 'leader'
+                    : prev + 1 >= count
+                      ? null
+                      : prev + 1,
+              );
+            }}
+            onSpliceBuildCar={() => {
+              evoClientRef.current?.injectGene(buildGeneHex);
+            }}
+            onEditBest={() => handleLoadGeneToBuild(bestChampionGeneHex)}
+            onDriveBest={() => handleDriveGeneInTest(bestChampionGeneHex)}
+            onChangePopSize={(popSize) => {
+              setEvoDesiredPopSize(popSize);
+              evoClientRef.current?.patchConfig({ popSize });
+            }}
+            onChangeMutationRate={(mutationRate) => {
+              setEvoDesiredMutRate(mutationRate);
+              evoClientRef.current?.patchConfig({ mutationRate });
+            }}
+            onChangeCourseSeed={(courseSeed) => {
+              setEvoDesiredSeed(courseSeed);
+              evoClientRef.current?.patchConfig({ courseSeed });
+            }}
+            onResetRoom={() => evoClientRef.current?.patchConfig({ reset: true })}
+            onToggleDock={() => setDockCollapsed((v) => !v)}
+          />
+        )}
+      </Suspense>
 
       <Suspense fallback={null}>
         <TuneLutModal
@@ -907,14 +963,16 @@ export default function App() {
         />
       </Suspense>
 
-      <ImportGateModal
-        config={importGate}
-        previewRoot={parsedImportRootRef.current}
-        onSelectStarter={(pid) => { if (importGate) applyIngestedToGate(buildProceduralImportStarter(pid), importGate.targetMode); }}
-        onDriveNativeKhr={importGate?.hasNativeKhr ? handleDriveNativeKhr : undefined}
-        onCancel={closeImportGate}
-        onConfirm={handleConfirmImportGate}
-      />
+      <Suspense fallback={null}>
+        <ImportGateModal
+          config={importGate}
+          previewRoot={parsedImportRootRef.current}
+          onSelectStarter={(pid) => { if (importGate) applyIngestedToGate(buildProceduralImportStarter(pid), importGate.targetMode); }}
+          onDriveNativeKhr={importGate?.hasNativeKhr ? handleDriveNativeKhr : undefined}
+          onCancel={closeImportGate}
+          onConfirm={handleConfirmImportGate}
+        />
+      </Suspense>
     </div>
   );
 }

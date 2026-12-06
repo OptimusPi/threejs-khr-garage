@@ -167,6 +167,12 @@ function resolvePartJointCfg(role: VehicleSemanticRole, box: THREE.Box3, c: THRE
       return { piv: [c.x, c.y, c.z], kind: 'prismatic', axis: [0, 0, -1], limits: [0, 0.45], massKg: 12, breakImpulse: 1800 };
     case 'bumper':
       return { piv: [c.x, c.y, c.z], kind: 'fixed', axis: [0, 1, 0], limits: [0, 0], massKg: 24, breakImpulse: 2100 };
+    case 'fender':
+      return { piv: [c.x, c.y, c.z], kind: 'fixed', axis: [0, 1, 0], limits: [0, 0], massKg: 14, breakImpulse: 1850 };
+    case 'engine':
+      return { piv: [c.x, c.y, c.z], kind: 'fixed', axis: [0, 1, 0], limits: [0, 0], massKg: 145, breakImpulse: 2600 };
+    case 'radiator':
+      return { piv: [c.x, c.y, c.z], kind: 'fixed', axis: [0, 1, 0], limits: [0, 0], massKg: 14, breakImpulse: 1450 };
     default:
       return null;
   }

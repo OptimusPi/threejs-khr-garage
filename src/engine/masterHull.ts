@@ -175,8 +175,8 @@ function archPoints(
   if (baseOffset >= radius) {
     // The sill is above the complete wheel crown: retain the true arch for
     // wheelhouse/flare consumers, while the side-loft caller omits this cut.
-    for (let i = 0; i <= 32; i++) {
-      const theta = Math.PI - (Math.PI * i) / 32;
+    for (let i = 0; i <= 6; i++) {
+      const theta = Math.PI - (Math.PI * i) / 6;
       points.push({ z: centerZ + radius * Math.cos(theta), y: centerY + radius * Math.sin(theta) });
     }
     return { axle, centerZ, centerY, radius, points };
@@ -184,7 +184,7 @@ function archPoints(
   const alpha = Math.asin(clamp(baseOffset / radius, 0, 1));
   const start = Math.PI - alpha;
   const end = alpha;
-  const segments = 32;
+  const segments = 6;
   for (let i = 0; i <= segments; i++) {
     const theta = start + ((end - start) * i) / segments;
     points.push({

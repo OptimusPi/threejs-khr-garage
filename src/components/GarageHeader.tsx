@@ -1,23 +1,25 @@
 import React from 'react';
-import { Download, Share2 } from 'lucide-react';
+import { Download, FolderOpen, Save, Share2 } from 'lucide-react';
 import type { ExportForwardAxis, GarageMode, GlbValidationReport } from '../engine/vehicleSpecs';
 
 interface GarageHeaderProps {
   mode: GarageMode;
-  dcStyle?: boolean;
+  kolmoStyle?: boolean;
   forwardAxis: ExportForwardAxis;
   exporting?: boolean;
   lastValidation: GlbValidationReport | null;
   onSetMode: (m: GarageMode) => void;
-  onToggleDcStyle?: () => void;
+  onToggleKolmoStyle?: () => void;
   onSetForwardAxis: (axis: ExportForwardAxis) => void;
   onShareUrl?: () => void;
+  onSaveProject?: () => void;
+  onLoadProject?: (file: File) => void;
   onExportGlb: () => void;
 }
 
 export const GarageHeader: React.FC<GarageHeaderProps> = ({
-  mode, dcStyle = false, forwardAxis, exporting = false, lastValidation,
-  onSetMode, onToggleDcStyle, onSetForwardAxis, onShareUrl, onExportGlb,
+  mode, kolmoStyle = false, forwardAxis, exporting = false, lastValidation,
+  onSetMode, onToggleKolmoStyle, onSetForwardAxis, onShareUrl, onSaveProject, onLoadProject, onExportGlb,
 }) => (
   <header className="min-h-9 shrink-0 flex items-center justify-between gap-2 py-1 pt-[max(0.25rem,env(safe-area-inset-top))] pl-[max(0.625rem,env(safe-area-inset-left))] pr-[max(0.625rem,env(safe-area-inset-right))] bg-[var(--surface-canvas)] border-b border-[var(--border-hairline)] z-30 overflow-x-auto no-scrollbar">
     <div className="flex items-center gap-2 shrink-0">
@@ -66,6 +68,34 @@ export const GarageHeader: React.FC<GarageHeaderProps> = ({
         >
           {lastValidation.valid ? 'KHR✓' : 'ERR'}
         </span>
+      )}
+      {onSaveProject && (
+        <button
+          type="button"
+          onClick={onSaveProject}
+          className="touch-target inline-flex items-center justify-center gap-1 px-2 py-0.5 rounded-xs bg-[var(--surface-dock)] border border-[var(--border-hairline)] text-[var(--ink-primary)] hover:border-zinc-500 whitespace-nowrap shrink-0 cursor-pointer"
+          title="Save .kolmo-garage.json project"
+        >
+          <Save className="w-3 h-3" /> Save
+        </button>
+      )}
+      {onLoadProject && (
+        <label
+          className="touch-target inline-flex items-center justify-center gap-1 px-2 py-0.5 rounded-xs bg-[var(--surface-dock)] border border-[var(--border-hairline)] text-[var(--ink-primary)] hover:border-zinc-500 whitespace-nowrap shrink-0 cursor-pointer"
+          title="Load .kolmo-garage.json project"
+        >
+          <FolderOpen className="w-3 h-3" /> Load
+          <input
+            type="file"
+            accept=".kolmo-garage.json,.json,application/json"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.currentTarget.files?.[0];
+              e.currentTarget.value = '';
+              if (f) onLoadProject(f);
+            }}
+          />
+        </label>
       )}
       {onShareUrl && (
         <button

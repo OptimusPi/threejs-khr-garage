@@ -16,7 +16,7 @@ import {
   type EvoServerMessage,
   type RoomSnapshot,
 } from './evoProtocol';
-import { formatKolmogorovGene, parseKolmogorovGene } from '@khr3/kolmo';
+import { formatKolmogorovGene, parseKolmogorovGene } from './vehicleBlueprint';
 
 export interface EvoClientCallbacks {
   onSnapshot: (snapshot: RoomSnapshot) => void;

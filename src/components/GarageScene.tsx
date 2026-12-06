@@ -1,5 +1,5 @@
-import { SeatedDriver } from './SeatedDriver';
-import type { BuiltBodyRig } from '@khr3/kolmo';
+const LazySeatedDriver = React.lazy(() => import('./SeatedDriver').then((m) => ({ default: m.SeatedDriver })));
+import type { BuiltBodyRig } from '../engine/seatedDriver';
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { Canvas, ThreeEvent, useFrame, useThree } from '@react-three/fiber';
@@ -7,9 +7,9 @@ import { Bvh, Environment, GizmoHelper, GizmoViewport, Grid, Html, Lightformer, 
 import { damp } from 'maath/easing';
 import { type KhrAssetBundle } from '@khr3/core';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
-import { wheelContactPlaneY, type GarageMode, type VehicleArchetypeId } from '@khr3/kolmo';
+import { wheelContactPlaneY, type GarageMode, type PartOffsetMap, type VehicleArchetypeId } from '../engine/vehicleSpecs';
 import { computeCenteredFlipY, computePerspectiveCameraFit } from '../engine/cameraMath';
-import type { BuiltVehicleRig } from '@khr3/kolmo';
+import type { BuiltVehicleRig } from '../engine/vehicleBuilder';
 import {
   appendFilledTriangles, findChassisPartId, findNearestMeshVertex, floodFillPart, isolatePaintPart,
   knifeCutPolygon, paintBrushStroke, paintExactFace, paintTopologicalIsland, pushPaintUndo, syncPaintColors,
@@ -18,9 +18,9 @@ import {
 import { compilePaintSessionToVehicleRig, cutWheelCylinderAtPoint } from '../engine/paintVehicleRig';
 import { PhysicsOverlays } from './PhysicsOverlays';
 import { KolmoStyle } from './KolmoStyle';
+import { SocketGhostPreviews } from './SocketGhostPreviews';
 import type { TestPadGravityId } from './TestPadSceneLayer';
 import type { TestWorldId } from '../worlds/speedway/worldMath';
-import { TraceSceneLayer } from './TraceSceneLayer';
 import type { HighPolyGuideBvh } from '../engine/bvhSurfaceSnap';
 import type { TraceShellState } from '../engine/shellTracer';
 import { applyHiddenPartNames, nextHiddenPartNames } from '../engine/partVisibility';
@@ -33,19 +33,21 @@ import {
 } from './BuildPartMenu';
 import type { EvolutionSceneLayerProps } from './EvolutionSceneLayer';
 
+const LazyTraceSceneLayer = React.lazy(() => import('./TraceSceneLayer').then((m) => ({ default: m.TraceSceneLayer })));
 const LazyTestPadSceneLayer = React.lazy(() => import('./TestPadSceneLayer'));
 const LazyEvolutionSceneLayer = React.lazy(() => import('./EvolutionSceneLayer'));
 export type PaintToolMode = 'knife' | 'face' | 'island' | 'brush' | 'fill' | 'wheel' | 'hole' | 'eyedropper';
 export type PaintSnapView = 'left' | 'right' | 'top' | 'front' | 'rear' | 'iso';
 
 export interface GarageSceneProps {
-  dcStyle?: boolean;
+  kolmoStyle?: boolean;
   mode: GarageMode;
   archetype?: VehicleArchetypeId;
   driver?: BuiltBodyRig | null;
   rig: BuiltVehicleRig;
   testRig: BuiltVehicleRig;
   nativeTestBundle?: KhrAssetBundle | null;
+  partOffsets?: PartOffsetMap;
   paintSession: PaintableMeshSession | null;
   paintVersion?: number;
   paintWireframe?: boolean;
@@ -69,8 +71,8 @@ export interface GarageSceneProps {
 
 const _tmpVec = new THREE.Vector3(), _tmpNormal = new THREE.Vector3(), _invMat = new THREE.Matrix4();
 const INTERNAL_NAMES = new Set([
-  'engine', 'gearbox', 'fuel_tank', 'dashboard', 'steering_wheel', 'shifter', 'pedals',
-  'seat_fl', 'seat_fr', 'seat_bench', 'chassis_floorplate',
+  'engine', 'radiator', 'gearbox', 'fuel_tank', 'dashboard', 'steering_wheel', 'shifter', 'pedals',
+  'seat_fl', 'seat_fr', 'seat_bench', 'seat_rear_bench', 'chassis_floorplate',
 ]);
 
 function applyAxisAngle(node: THREE.Object3D, axis: [number, number, number], angle: number): void {
@@ -90,6 +92,7 @@ function animateRigJoints(
       const target =
         j.role === 'door_fl' || j.role === 'door_rl' ? -1.08
         : j.role === 'door_fr' || j.role === 'door_rr' ? 1.08
+        : j.nodeName === 'liftgate' ? 1.32
         : j.role === 'trunk' ? 0.95 : j.role === 'hood' ? -0.95 : j.role === 'tailgate' ? -1.48
         : j.limits[0] < 0 ? j.limits[0] : j.limits[1];
       applyAxisAngle(node, j.axis, target * progress);
@@ -98,7 +101,8 @@ function animateRigJoints(
       const travelProgress = j.role === 'glass' ? windowProgress
         : j.nodeName.startsWith('slide_carrier_') ? Math.min(1, progress * 4)
         : j.nodeName.startsWith('door_slide_') ? Math.max(0, (progress - 0.25) / 0.75) : progress;
-      if (base) node.position.set(base.x + j.axis[0] * j.limits[1] * travelProgress, base.y + j.axis[1] * j.limits[1] * travelProgress, base.z + j.axis[2] * j.limits[1] * travelProgress);
+      const target = j.limits[0] < 0 ? j.limits[0] : j.limits[1];
+      if (base) node.position.set(base.x + j.axis[0] * target * travelProgress, base.y + j.axis[1] * target * travelProgress, base.z + j.axis[2] * target * travelProgress);
     }
   }
 }
@@ -111,7 +115,7 @@ interface InnerProps extends GarageSceneProps {
 }
 
 const SceneInner: React.FC<InnerProps> = ({
-  dcStyle = false, mode, archetype = 'pickup', driver, rig, testRig, nativeTestBundle = null, paintSession, paintVersion = 0, paintWireframe = false,
+  kolmoStyle = false, mode, archetype = 'pickup', driver, rig, testRig, nativeTestBundle = null, partOffsets, paintSession, paintVersion = 0, paintWireframe = false,
   doorsOpen, windowsOpen, flipped, xray, showPhysicsOverlays, showIkDots, steerSweep, throttlePulse,
   gravityId = 'earth', padPaused = false, padTimeScale = 1, ecctrlDebug = false, worldId = 'speedway',
   fireSlugNonce = 0, resetPadNonce = 0, testTelemetryRef, selectedPartName, onSelectPart,
@@ -126,6 +130,7 @@ const SceneInner: React.FC<InnerProps> = ({
   const mutatedRafRef = useRef<number | null>(null);
   const basePosMapRef = useRef<Map<string, THREE.Vector3>>(new Map());
   const previewBasePosRef = useRef<Map<string, THREE.Vector3>>(new Map());
+  const hoveredPartRef = useRef<string | null>(null);
   const hoverLoopRef = useRef<THREE.LineLoop | null>(null);
   const hoverFillRef = useRef<THREE.Mesh | null>(null);
   const hoverGeo = useMemo(() => {
@@ -424,12 +429,12 @@ const SceneInner: React.FC<InnerProps> = ({
 
   return (
     <>
-      <color attach="background" args={[dcStyle ? '#161b26' : '#242936']} />
-      <hemisphereLight args={['#f8fafc', '#64748b', dcStyle ? 1.15 : 0.8]} />
-      <ambientLight intensity={dcStyle ? 0.55 : 0.22} />
+      <color attach="background" args={[kolmoStyle ? '#161b26' : '#242936']} />
+      <hemisphereLight args={['#f8fafc', '#64748b', kolmoStyle ? 1.15 : 0.8]} />
+      <ambientLight intensity={kolmoStyle ? 0.55 : 0.22} />
       <directionalLight
         position={mode === 'evolve' || (mode === 'test' && worldId !== 'pad') ? [-520, 720, 380] : [10, 18, 12]}
-        intensity={dcStyle ? 1.9 : mode === 'evolve' || (mode === 'test' && worldId !== 'pad') ? 1.85 : 1.45}
+        intensity={kolmoStyle ? 1.9 : mode === 'evolve' || (mode === 'test' && worldId !== 'pad') ? 1.85 : 1.45}
         castShadow
         shadow-mapSize={[2048, 2048]}
         shadow-camera-near={mode === 'evolve' || (mode === 'test' && worldId !== 'pad') ? 40 : 2}
@@ -441,9 +446,9 @@ const SceneInner: React.FC<InnerProps> = ({
         shadow-bias={-0.0003}
         shadow-normalBias={mode === 'evolve' || (mode === 'test' && worldId !== 'pad') ? 0.045 : 0.014}
       />
-      <directionalLight position={[-10, 10, -12]} color={dcStyle ? '#bae6fd' : '#e2e8f0'} intensity={dcStyle ? 0.95 : 0.75} />
-      <directionalLight position={[0, -8, 4]} color="#cbd5e1" intensity={dcStyle ? 0.65 : 0.35} />
-      {!dcStyle && (
+      <directionalLight position={[-10, 10, -12]} color={kolmoStyle ? '#bae6fd' : '#e2e8f0'} intensity={kolmoStyle ? 0.95 : 0.75} />
+      <directionalLight position={[0, -8, 4]} color="#cbd5e1" intensity={kolmoStyle ? 0.65 : 0.35} />
+      {!kolmoStyle && (
         <Environment resolution={64}>
           <Lightformer form="rect" intensity={2.2} color="#fff7ed" position={[0, 5, 4]} scale={[7, 3, 1]} rotation-x={Math.PI / 2} />
           <Lightformer form="rect" intensity={1.4} color="#dbeafe" position={[-5, 1, -2]} scale={[3, 5, 1]} rotation-y={Math.PI / 2} />
@@ -488,11 +493,27 @@ const SceneInner: React.FC<InnerProps> = ({
                 onOpenBuildPartMenu(cur.name, [hit.point.x, hit.point.y, hit.point.z]);
               }
             }}
+            onPointerMove={(e) => {
+              let cur: THREE.Object3D | null = e.object;
+              while (cur && !rig.partsByName.has(cur.name)) cur = cur.parent;
+              hoveredPartRef.current = cur && rig.partsByName.has(cur.name) ? cur.name : null;
+            }}
+            onPointerOut={() => { hoveredPartRef.current = null; }}
             onDoubleClick={(e) => { e.stopPropagation(); onToggleDoors(); }}
           >
             <primitive object={rig.root} dispose={null} />
-            {driver && <SeatedDriver body={driver} vehicle={rig.root} />}
-            <KolmoStyle root={rig.root} enabled={dcStyle} />
+            {driver && (
+              <Suspense fallback={null}>
+                <LazySeatedDriver body={driver} vehicle={rig.root} />
+              </Suspense>
+            )}
+            <KolmoStyle root={rig.root} enabled={kolmoStyle} />
+            <SocketGhostPreviews
+              scene={rig.root}
+              hoveredPartRef={hoveredPartRef}
+              activePartName={selectedPartName}
+              partOffsets={partOffsets}
+            />
             <PhysicsOverlays rig={rig} showPhysicsOverlays={showPhysicsOverlays} showIkDots={showIkDots} throttlePulse={throttlePulse} />
             {selectedObj && (
               <TransformControls
@@ -507,17 +528,22 @@ const SceneInner: React.FC<InnerProps> = ({
         </Bvh>
       )}
 
-      {mode === 'trace' && <TraceSceneLayer guide={traceGuide} traceState={traceState} doorsOpen={doorsOpen} onClickSurfaceDot={onTraceDot} />}
+      {mode === 'trace' && (
+        <Suspense fallback={null}>
+          <LazyTraceSceneLayer guide={traceGuide} traceState={traceState} doorsOpen={doorsOpen} onClickSurfaceDot={onTraceDot} />
+        </Suspense>
+      )}
 
       {mode === 'paint' && paintSession && paintPreviewRig && (
         <group onDoubleClick={(e) => { e.stopPropagation(); onToggleDoors(); }}>
           <primitive object={paintPreviewRig.root} dispose={null} />
-          <KolmoStyle root={paintPreviewRig.root} enabled={dcStyle} />
+          <KolmoStyle root={paintPreviewRig.root} enabled={kolmoStyle} />
           <PhysicsOverlays rig={paintPreviewRig} showPhysicsOverlays={true} showIkDots={false} throttlePulse={true} />
         </group>
       )}
 
       {mode === 'paint' && paintSession && !paintPreviewRig && (
+        <Bvh firstHitOnly>
         <group>
           <primitive
             object={paintSession.mesh}
@@ -607,11 +633,12 @@ const SceneInner: React.FC<InnerProps> = ({
             </Html>
           )}
         </group>
+        </Bvh>
       )}
 
       {mode === 'test' && (
         <Suspense fallback={null}>
-          <LazyTestPadSceneLayer driver={driver} rig={testRig} nativeBundle={nativeTestBundle} worldId={worldId} doorsOpen={doorsOpen} windowsOpen={windowsOpen} fireSlugNonce={fireSlugNonce} resetNonce={resetPadNonce} telemetryRef={testTelemetryRef} gravityId={gravityId} paused={padPaused} timeScale={padTimeScale} ecctrlDebug={ecctrlDebug} dcStyle={dcStyle} />
+          <LazyTestPadSceneLayer driver={driver} rig={testRig} nativeBundle={nativeTestBundle} worldId={worldId} doorsOpen={doorsOpen} windowsOpen={windowsOpen} fireSlugNonce={fireSlugNonce} resetNonce={resetPadNonce} telemetryRef={testTelemetryRef} gravityId={gravityId} paused={padPaused} timeScale={padTimeScale} ecctrlDebug={ecctrlDebug} kolmoStyle={kolmoStyle} />
         </Suspense>
       )}
 

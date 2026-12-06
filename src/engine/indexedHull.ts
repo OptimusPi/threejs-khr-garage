@@ -116,9 +116,9 @@ export interface IndexedHullOptions extends MasterHullOptions {
 }
 
 /** All tessellation density derives from one `lod` integer. */
-export function lodResolution(lod = 2) {
+export function lodResolution(lod = 1) {
   const l = THREE.MathUtils.clamp(Math.round(lod), 1, 4);
-  return { NS: 4 * l, NG: 2 * l, NA1: l, NA2: 3 * l, maxStepM: 0.2 / l, archSegs: 8 * l };
+  return { NS: 2 * l, NG: l, NA1: l, NA2: 2 * l, maxStepM: 0.55 / l, archSegs: 6 * l };
 }
 
 /** Face normals within this angle count as one direction when mitering offsets. */
@@ -489,12 +489,40 @@ export function buildAllPanelSolids(hull: IndexedHull): PanelSolid[] {
 }
 
 export function panelSolidToGeometry(solid: PanelSolid): THREE.BufferGeometry {
+  const posFlat = solid.positions.flat();
   const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(solid.positions.flat(), 3));
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(posFlat, 3));
   geo.setIndex(solid.triangles.flat());
-  // Flat shading look for hard jambs: de-index then compute normals.
+  // Flat shading look for hard jambs & inner faces; smooth normals computed only on exterior skin.
   const flat = geo.toNonIndexed();
   flat.computeVertexNormals();
   geo.dispose();
+
+  const outerIdx: number[] = [];
+  const isOuterTri: boolean[] = new Array(solid.triangles.length);
+  for (let t = 0; t < solid.triangles.length; t++) {
+    const [a, b, c] = solid.triangles[t];
+    const outer = solid.sourceIds[a] >= 0 && solid.sourceIds[b] >= 0 && solid.sourceIds[c] >= 0;
+    isOuterTri[t] = outer;
+    if (outer) outerIdx.push(a, b, c);
+  }
+  if (outerIdx.length > 0) {
+    const smoothOuter = new THREE.BufferGeometry();
+    smoothOuter.setAttribute('position', new THREE.Float32BufferAttribute(posFlat, 3));
+    smoothOuter.setIndex(outerIdx);
+    smoothOuter.computeVertexNormals();
+    const smoothNrm = smoothOuter.attributes.normal as THREE.BufferAttribute;
+    const dstNrm = flat.attributes.normal as THREE.BufferAttribute;
+    for (let t = 0; t < solid.triangles.length; t++) {
+      if (!isOuterTri[t]) continue;
+      const [a, b, c] = solid.triangles[t];
+      const base = t * 3;
+      dstNrm.setXYZ(base, smoothNrm.getX(a), smoothNrm.getY(a), smoothNrm.getZ(a));
+      dstNrm.setXYZ(base + 1, smoothNrm.getX(b), smoothNrm.getY(b), smoothNrm.getZ(b));
+      dstNrm.setXYZ(base + 2, smoothNrm.getX(c), smoothNrm.getY(c), smoothNrm.getZ(c));
+    }
+    dstNrm.needsUpdate = true;
+    smoothOuter.dispose();
+  }
   return flat;
 }

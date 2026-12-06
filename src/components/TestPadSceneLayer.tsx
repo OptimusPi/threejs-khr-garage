@@ -1,9 +1,9 @@
 import { SeatedDriver } from './SeatedDriver';
-import type { BuiltBodyRig } from '@khr3/kolmo';
+import type { BuiltBodyRig } from '../engine/seatedDriver';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { useFrame, useThree } from '@react-three/fiber';
-import { KeyboardControls, useKeyboardControls, type KeyboardControlsEntry } from '@react-three/drei';
+import { Bvh, KeyboardControls, useKeyboardControls, type KeyboardControlsEntry } from '@react-three/drei';
 import { damp3 } from 'maath/easing';
 import { BallCollider, RigidBody } from '@react-three/rapier';
 import { useButtonStore, useJoystickStore } from '@pinkaphant/ecctrl/input';
@@ -12,8 +12,8 @@ import type { EcctrlUserDataType } from '@pinkaphant/ecctrl';
 import { PhysicsWorld, cloneKhrBundle, disposeKhrBundle, type KhrAssetBundle } from '@khr3/core';
 import { KhrVehicle, type KhrVehicleJointsHandle } from '@khr3/core/vehicle';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
-import type { BuiltVehicleRig } from '@khr3/kolmo';
-import { disposeRigBundle, rigToKhrBundle } from '@khr3/kolmo';
+import type { BuiltVehicleRig } from '../engine/vehicleBuilder';
+import { disposeRigBundle, rigToKhrBundle } from '../engine/rigBundle';
 import {
   CAR_AMPHIBIOUS_WATER_CONFIG,
   resolveCarThrusterCommand,
@@ -23,6 +23,7 @@ import { EndlessC12CityWorld, evalC12CityWaterLevel } from '../worlds/c12City/En
 import { SpeedwayWorld } from '../worlds/speedway/SpeedwayWorld';
 import { resolveWorldSpawn, type TestWorldId } from '../worlds/speedway/worldMath';
 import { KolmoStyle } from './KolmoStyle';
+import { SocketGhostPreviews } from './SocketGhostPreviews';
 import { TestPadObstacles } from './TestPadObstacles';
 
 export type TestPadButton = 'brake' | 'boost';
@@ -40,12 +41,24 @@ export const testPadKeyMap: KeyboardControlsEntry<TestPadControl>[] = [
 ];
 
 const ZERO_STICK = { x: 0, y: 0 };
+const _stickScratch = { x: 0, y: 0 };
 
-function deadzoneStick(x: number, y: number, dz = 0.08): { x: number; y: number } {
+function deadzoneStick(
+  x: number,
+  y: number,
+  out: { x: number; y: number },
+  dz = 0.08,
+): { x: number; y: number } {
   const r = Math.hypot(x, y);
-  if (r <= dz) return ZERO_STICK;
+  if (r <= dz) {
+    out.x = 0;
+    out.y = 0;
+    return out;
+  }
   const s = (Math.min(1, r) - dz) / ((1 - dz) * r);
-  return { x: x * s, y: y * s };
+  out.x = x * s;
+  out.y = y * s;
+  return out;
 }
 
 export function buildTestPadMovement(
@@ -55,12 +68,15 @@ export function buildTestPadMovement(
   isWheeledCar = true,
   hasThrusters = false,
   submergedFraction = 0,
+  joyOut: { x: number; y: number } = { x: 0, y: 0 },
 ): VehicleInput {
-  const j = deadzoneStick(stick.x, stick.y);
+  const j = deadzoneStick(stick.x, stick.y, _stickScratch);
   const boostActive = keys.boost || Boolean(buttons.boost);
   const brake = (keys.brake || Boolean(buttons.brake)) && !(isWheeledCar && hasThrusters && boostActive);
   const forward = keys.forward || j.y > 0.12;
   const backward = keys.backward || j.y < -0.12;
+  joyOut.x = j.x;
+  joyOut.y = 0;
 
   if (!isWheeledCar) {
     // Pure rotorcraft / drone (no wheels)
@@ -72,7 +88,7 @@ export function buildTestPadMovement(
       brake,
       throttleUp: boostActive || forward,
       throttleDown: backward,
-      joystickL: { x: j.x, y: 0 },
+      joystickL: joyOut,
       joystickR: ZERO_STICK,
     };
   }
@@ -95,7 +111,7 @@ export function buildTestPadMovement(
     boost: thrusterCmd.boost,
     throttleUp: false,
     throttleDown: false,
-    joystickL: { x: j.x, y: 0 },
+    joystickL: joyOut,
     joystickR: ZERO_STICK,
   };
 }
@@ -114,7 +130,7 @@ export interface TestPadSceneLayerProps {
   timeScale?: number;
   ecctrlDebug?: boolean;
   worldId?: TestWorldId;
-  dcStyle?: boolean;
+  kolmoStyle?: boolean;
 }
 
 type FiredSlug = { id: number; pos: [number, number, number]; vel: [number, number, number] };
@@ -133,7 +149,7 @@ function TestPadSim({
   telemetryRef,
   ecctrlDebug = false,
   worldId = 'c12-city',
-  dcStyle = false,
+  kolmoStyle = false,
   paused = false,
   timeScaleRef,
 }: Omit<TestPadSceneLayerProps, 'resetNonce' | 'timeScale'> & { timeScaleRef: React.RefObject<number> }) {
@@ -207,6 +223,8 @@ function TestPadSim({
   const follow = useRef<THREE.Vector3 | null>(null);
   const hudClock = useRef(0);
   const submergedRef = useRef(0);
+  const joyScratchRef = useRef({ x: 0, y: 0 });
+  const hoveredPartRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (fireSlugNonce <= 0) return;
@@ -286,6 +304,7 @@ function TestPadSim({
         isWheeledCar,
         hasThrusters,
         submergedRef.current,
+        joyScratchRef.current,
       ),
     );
 
@@ -326,20 +345,32 @@ function TestPadSim({
       ) : (
         <SpeedwayWorld paused={paused} timeScale={timeScaleRef} />
       )}
-      <group onClick={(e) => { e.stopPropagation(); joints.current?.toggleHitObject(e.object); }}>
-        {driver && <SeatedDriver body={driver} vehicle={bundle.scene} />}
-        <KolmoStyle root={bundle.scene} enabled={dcStyle} />
-        <KhrVehicle
-          ref={vehicle}
-          jointsRef={joints}
-          bundle={bundle}
-          position={spawn.position}
-          rotation={spawn.rotation}
-          waterConfig={isWheeledCar ? CAR_AMPHIBIOUS_WATER_CONFIG : undefined}
-          wheelConfig={{ debug: ecctrlDebug, debuggerArrowScale: 0.02 }}
-          propellerConfig={{ debug: ecctrlDebug }}
-        />
-      </group>
+      <Bvh firstHitOnly>
+        <group
+          onClick={(e) => { e.stopPropagation(); joints.current?.toggleHitObject(e.object); }}
+          onPointerOver={(e) => { hoveredPartRef.current = e.object.name || null; }}
+          onPointerOut={() => { hoveredPartRef.current = null; }}
+        >
+          {driver && <SeatedDriver body={driver} vehicle={bundle.scene} />}
+          <KolmoStyle root={bundle.scene} enabled={kolmoStyle} />
+          <KhrVehicle
+            ref={vehicle}
+            jointsRef={joints}
+            bundle={bundle}
+            position={spawn.position}
+            rotation={spawn.rotation}
+            waterConfig={isWheeledCar ? CAR_AMPHIBIOUS_WATER_CONFIG : undefined}
+            wheelConfig={{ debug: ecctrlDebug, debuggerArrowScale: 0.02 }}
+            propellerConfig={{ debug: ecctrlDebug }}
+          />
+          <SocketGhostPreviews
+            scene={bundle.scene}
+            jointsRef={joints}
+            vehicleRef={vehicle}
+            hoveredPartRef={hoveredPartRef}
+          />
+        </group>
+      </Bvh>
       {firedSlugs.map((s) => (
         <RigidBody key={s.id} type="dynamic" colliders={false} ccd position={s.pos} linearVelocity={s.vel} userData={slugUserData}>
           <BallCollider args={[0.22]} mass={95} restitution={0.45} friction={0.4} />

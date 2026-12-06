@@ -1,4 +1,4 @@
-import { ARCHETYPE_SPECS, type GarageMode, type VehicleArchetypeId, type VehicleLoadout } from '@khr3/kolmo';
+import { ARCHETYPE_SPECS, type GarageMode, type VehicleArchetypeId, type VehicleLoadout } from './vehicleSpecs';
 import {
   CAR_RECIPE_PRESETS,
   PICKUP_PARAMS,
@@ -10,9 +10,9 @@ import {
   unpackKolmogorovGene,
   type CarRecipe,
   type ParamDef,
-} from '@khr3/kolmo';
-import { buildProceduralVehicle } from '@khr3/kolmo';
-import { exportVehicleGlb } from '@khr3/kolmo';
+} from './vehicleBlueprint';
+import { buildProceduralVehicle } from './vehicleBuilder';
+import { exportVehicleGlb } from './glbExporter';
 
 export interface KolmoGarageHost {
   getLoadout: () => VehicleLoadout;

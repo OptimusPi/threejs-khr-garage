@@ -1,8 +1,8 @@
 import { useEffect, useMemo } from 'react';
 import { useFrame } from '@react-three/fiber';
 import { Matrix4, type Object3D } from 'three';
-import type { BuiltBodyRig } from '@khr3/kolmo';
-import { createSeatedDriver } from '@khr3/kolmo';
+import type { BuiltBodyRig } from '../engine/seatedDriver';
+import { createSeatedDriver } from '../engine/seatedDriver';
 
 export function SeatedDriver({ body, vehicle }: { body: BuiltBodyRig; vehicle: Object3D }) {
   const fitted = useMemo(() => {

@@ -8,7 +8,7 @@ import {
   type PaintPartEntry, type VehicleArchetypeId, type VehicleSemanticRole,
 } from './vehicleSpecs';
 import { countObjectRawTris, extractAndDecimateMeshes } from './meshDecimator';
-import { buildProceduralVehicle } from '@khr3/kolmo';
+import { buildProceduralVehicle } from './vehicleBuilder';
 import type { KolmogorovDriveTune } from './kolmogorovTune';
 
 function createGarageGltfLoader(): GLTFLoader {

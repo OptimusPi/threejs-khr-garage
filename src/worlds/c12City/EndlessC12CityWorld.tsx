@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import * as THREE from 'three';
 import { useFrame } from '@react-three/fiber';
+import { signal } from '@preact/signals-core';
 import { CuboidCollider, RigidBody } from '@react-three/rapier';
 import type { EcctrlVehicleHandle } from '@pinkaphant/ecctrl/vehicle';
 import {
@@ -422,7 +423,22 @@ export function EndlessC12CityWorld({
 }: {
   vehicleRef: React.RefObject<EcctrlVehicleHandle | null>;
 }) {
-  const [centerTile, setCenterTile] = useState<[number, number]>([0, 0]);
+  const centerTileSig = useMemo(() => signal<[number, number]>([0, 0]), []);
+  const subscribeCenterTile = useCallback(
+    (onStoreChange: () => void) => {
+      let queued = false;
+      return centerTileSig.subscribe(() => {
+        if (queued) return;
+        queued = true;
+        queueMicrotask(() => {
+          queued = false;
+          onStoreChange();
+        });
+      });
+    },
+    [centerTileSig],
+  );
+  const centerTile = useSyncExternalStore(subscribeCenterTile, () => centerTileSig.peek());
   const centerTileRef = useRef<[number, number]>([0, 0]);
 
   // Fixed 25-slot O(1) modulo-5x5 tile cache (zero unbounded Map growth!)
@@ -604,7 +620,7 @@ export function EndlessC12CityWorld({
     const niz = worldToC12TileIndex(v.currPos.z);
     if (nix !== centerTileRef.current[0] || niz !== centerTileRef.current[1]) {
       centerTileRef.current = [nix, niz];
-      setCenterTile([nix, niz]);
+      centerTileSig.value = [nix, niz];
     }
   });
 

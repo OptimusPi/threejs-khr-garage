@@ -8,8 +8,8 @@ import {
   type VehicleArchetypeId,
   type VehicleLoadout,
   type WheelPresetId,
-} from '@khr3/kolmo';
-import { resolveArchetypeSpec, type BuiltVehicleRig } from '@khr3/kolmo';
+} from '../engine/vehicleSpecs';
+import { resolveArchetypeSpec, type BuiltVehicleRig } from '../engine/vehicleBuilder';
 import {
   CAR_RECIPE_PRESETS,
   PICKUP_PARAMS,
@@ -27,7 +27,7 @@ import {
   unpackKolmogorovByte,
   unpackKolmogorovGene,
   type ParamDef,
-} from '@khr3/kolmo';
+} from '../engine/vehicleBlueprint';
 import { WHEEL_LIBRARY_PRESETS } from '../engine/wheelMaker';
 
 export interface GarageBuildDockProps {

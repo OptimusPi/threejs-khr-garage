@@ -3,7 +3,7 @@ import { Crosshair, Play, Trophy, Wrench } from 'lucide-react';
 import type { EvoFollowSlot } from '../engine/cameraMath';
 import { describeGeneTraits } from '../engine/evoGenetics';
 import type { ChampionRecord, RoomSnapshot } from '../engine/evoProtocol';
-import { encodeKolmogorovChar, formatKolmogorovGene, packKolmogorovByte, unpackKolmogorovGene } from '@khr3/kolmo';
+import { encodeKolmogorovChar, formatKolmogorovGene, packKolmogorovByte, unpackKolmogorovGene } from '../engine/vehicleBlueprint';
 import type { EvolutionHudRefs } from './EvolutionSceneLayer';
 
 export interface EvolutionHudOverlayProps {

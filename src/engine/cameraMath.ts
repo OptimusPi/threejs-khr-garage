@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { damp3 } from 'maath/easing';
 
 export const GARAGE_CAMERA_FRAME_FILL = 0.72;
 
@@ -121,9 +122,8 @@ export function stepEvoFollowCamera(
     state.followVec.copy(carPos);
     camera.position.copy(state.followVec).add(_defaultChaseOffset);
   } else {
-    const alpha = 1 - Math.exp(-Math.max(0, dt) / 0.1);
     _camDelta.copy(state.followVec);
-    state.followVec.lerp(carPos, alpha);
+    damp3(state.followVec, carPos, 0.1, Math.max(0, dt));
     _camDelta.subVectors(state.followVec, _camDelta);
     camera.position.add(_camDelta);
   }

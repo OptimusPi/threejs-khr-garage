@@ -18,6 +18,9 @@ export type PartOffsetMap = Record<string, [number, number, number]>;
 export type VehicleSemanticRole =
   | 'chassis'
   | 'hood'
+  | 'fender'
+  | 'engine'
+  | 'radiator'
   | 'door_fl'
   | 'door_fr'
   | 'door_rl'
@@ -375,6 +378,9 @@ export function resolvePanelColor(
 export const PAINT_ROLE_OPTIONS: { role: VehicleSemanticRole; label: string; colorHex: string }[] = [
   { role: 'chassis', label: 'Chassis / Floorplate', colorHex: '#3f3f46' },
   { role: 'hood', label: 'Hood (Revolute)', colorHex: '#3b6bc4' },
+  { role: 'fender', label: 'Fender (Breakaway)', colorHex: '#0ea5e9' },
+  { role: 'engine', label: 'Engine (Breakaway)', colorHex: '#b91c1c' },
+  { role: 'radiator', label: 'Radiator (Breakaway)', colorHex: '#64748b' },
   { role: 'door_fl', label: 'Door FL (Revolute)', colorHex: '#d1322c' },
   { role: 'door_fr', label: 'Door FR (Revolute)', colorHex: '#ef4444' },
   { role: 'door_rl', label: 'Door RL (Revolute)', colorHex: '#ea580c' },

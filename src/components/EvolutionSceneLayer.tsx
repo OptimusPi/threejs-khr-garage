@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import * as THREE from 'three';
 import { useFrame, useThree } from '@react-three/fiber';
+import { signal, type Signal } from '@preact/signals-core';
 import { CuboidCollider, CylinderCollider, RigidBody, TrimeshCollider, type RapierRigidBody } from '@react-three/rapier';
 import type { EcctrlVehicleHandle } from '@pinkaphant/ecctrl/vehicle';
 import {
@@ -44,13 +45,13 @@ import {
   type CarEvalResult,
   type DecodedPoseFrame,
 } from '../engine/evoProtocol';
-import { disposeRigBundle, rigToKhrBundle } from '@khr3/kolmo';
-import { buildProceduralVehicle } from '@khr3/kolmo';
+import { disposeRigBundle, rigToKhrBundle } from '../engine/rigBundle';
+import { buildProceduralVehicle } from '../engine/vehicleBuilder';
 import {
   formatKolmogorovGene,
   parseKolmogorovGene,
   unpackKolmogorovGene,
-} from '@khr3/kolmo';
+} from '../engine/vehicleBlueprint';
 import { CAR_AMPHIBIOUS_WATER_CONFIG, stepVehicleWaterAndThrusters } from '../engine/waterPhysics';
 import { KolmoStyle } from './KolmoStyle';
 
@@ -121,7 +122,7 @@ export interface EvolutionSceneLayerProps {
   telemetryRef: React.RefObject<HTMLSpanElement | null>;
   hudRefs?: EvolutionHudRefs;
   poseFrameRef?: React.RefObject<DecodedPoseFrame | null>;
-  dcStyle?: boolean;
+  kolmoStyle?: boolean;
   onHeatComplete: (generation: number, results: CarEvalResult[]) => void;
 }
 
@@ -335,13 +336,28 @@ const EVO_RING_WINDOW_CHUNKS = 7; // 7 * 150m = 1050m sliding window in O(1) mod
 
 function EndlessEvolutionStreamWorld({
   course,
-  anchorChunk,
+  anchorChunkSig,
   elapsedSRef,
 }: {
   course: CourseData;
-  anchorChunk: number;
+  anchorChunkSig: Signal<number>;
   elapsedSRef: React.RefObject<number>;
 }) {
+  const subscribeAnchor = useCallback(
+    (onStoreChange: () => void) => {
+      let queued = false;
+      return anchorChunkSig.subscribe(() => {
+        if (queued) return;
+        queued = true;
+        queueMicrotask(() => {
+          queued = false;
+          onStoreChange();
+        });
+      });
+    },
+    [anchorChunkSig],
+  );
+  const anchorChunk = useSyncExternalStore(subscribeAnchor, () => anchorChunkSig.peek());
   const slotAssignments = useMemo(() => {
     const slots = new Array<number>(EVO_RING_WINDOW_CHUNKS).fill(0);
     for (let k = 0; k < EVO_RING_WINDOW_CHUNKS; k++) {
@@ -368,11 +384,11 @@ function EndlessEvolutionStreamWorld({
 
 function CollidingVehicleSlot({
   prepared,
-  dcStyle = false,
+  kolmoStyle = false,
   registerSlot,
 }: {
   prepared: PreparedSlot;
-  dcStyle?: boolean;
+  kolmoStyle?: boolean;
   registerSlot: (
     slot: number,
     v: EcctrlVehicleHandle | null,
@@ -422,7 +438,7 @@ function CollidingVehicleSlot({
 
   return (
     <>
-      <KolmoStyle root={bundle.scene} enabled={dcStyle} />
+      <KolmoStyle root={bundle.scene} enabled={kolmoStyle} />
       <KhrVehicle
         ref={setVehicleRef}
         jointsRef={setJointsRef}
@@ -513,7 +529,7 @@ function EvolutionRoundSim({
   breedNowNonce,
   telemetryRef,
   hudRefs,
-  dcStyle = false,
+  kolmoStyle = false,
   onRoundComplete,
 }: {
   course: CourseData;
@@ -530,7 +546,7 @@ function EvolutionRoundSim({
   breedNowNonce: number;
   telemetryRef: React.RefObject<HTMLSpanElement | null>;
   hudRefs?: EvolutionHudRefs;
-  dcStyle?: boolean;
+  kolmoStyle?: boolean;
   onRoundComplete: (roundIdx: number, results: CarEvalResult[], forceBreed: boolean) => void;
 }) {
   const { camera, controls } = useThree();
@@ -538,7 +554,7 @@ function EvolutionRoundSim({
   const sealedRoundRef = useRef(false);
   const hudClockRef = useRef(0);
   const elapsedSRef = useRef(0);
-  const [anchorChunk, setAnchorChunk] = useState(0);
+  const anchorChunkSig = useMemo(() => signal(0), []);
   const anchorChunkRef = useRef(0);
   const camStateRef = useRef(createEvoFollowCameraState(followSlot));
   const followSlotRef = useRef(followSlot);
@@ -584,8 +600,8 @@ function EvolutionRoundSim({
   }, [preparedSlots, priorRounds]);
 
   useEffect(() => {
-    setAnchorChunk(0);
-  }, [preparedSlots]);
+    anchorChunkSig.value = 0;
+  }, [preparedSlots, anchorChunkSig]);
 
   const registerSlot = useCallback(
     (
@@ -734,7 +750,7 @@ function EvolutionRoundSim({
     const nextAnchor = Math.max(anchorChunkRef.current, Math.max(leadRequiredAnchor, trailSafeAnchor));
     if (nextAnchor !== anchorChunkRef.current) {
       anchorChunkRef.current = nextAnchor;
-      setAnchorChunk(nextAnchor);
+      anchorChunkSig.value = nextAnchor;
     }
 
     syncCamera(dt);
@@ -772,14 +788,14 @@ function EvolutionRoundSim({
     <>
       <EndlessEvolutionStreamWorld
         course={course}
-        anchorChunk={anchorChunk}
+        anchorChunkSig={anchorChunkSig}
         elapsedSRef={elapsedSRef}
       />
       {preparedSlots.map((p) => (
         <CollidingVehicleSlot
           key={`${generation}_r${roundIndex}_${p.slot}_${p.geneHex}`}
           prepared={p}
-          dcStyle={dcStyle}
+          kolmoStyle={kolmoStyle}
           registerSlot={registerSlot}
         />
       ))}
@@ -818,7 +834,7 @@ export default function EvolutionSceneLayer({
   breedNowNonce = 0,
   telemetryRef,
   hudRefs,
-  dcStyle = false,
+  kolmoStyle = false,
   onHeatComplete,
 }: EvolutionSceneLayerProps) {
   const course = useMemo(() => createCourseData(courseSeed), [courseSeed]);
@@ -922,7 +938,7 @@ export default function EvolutionSceneLayer({
         breedNowNonce={breedNowNonce}
         telemetryRef={telemetryRef}
         hudRefs={hudRefs}
-        dcStyle={dcStyle}
+        kolmoStyle={kolmoStyle}
         onRoundComplete={handleRoundComplete}
       />
     </PhysicsWorld>
