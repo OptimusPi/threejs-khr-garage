@@ -12,14 +12,15 @@ import { Ecctrl, type EcctrlHandle, type EcctrlUserDataType } from '@pinkaphant/
 import { computed, signal } from '@preact/signals-core';
 import { Container, Text, withOpacity } from '@react-three/uikit';
 import {
-  PhysicsWorld,
   closedTargetForLimits,
   cloneKhrBundle,
   disposeKhrBundle,
   isJointOpen,
   openTargetForLimits,
+  type JointRuntime,
   type KhrAssetBundle,
 } from '@khr3/core';
+import { PhysicsWorld } from '@khr3/core/react';
 import { KhrVehicle, type KhrVehicleJointsHandle } from '@khr3/core/vehicle';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 import type { BuiltVehicleRig } from '../engine/vehicleBuilder';
@@ -229,8 +230,14 @@ function setRolePrefixOpen(j: KhrVehicleJointsHandle, rolePrefix: string, open: 
   }
 }
 
+function toggleJointRuntime(rt: JointRuntime | null | undefined): void {
+  if (!rt || rt.detached || !rt.limits || !rt.drive || rt.drive.stiffness === undefined) return;
+  const target = isJointOpen(rt) ? closedTargetForLimits(rt.limits) : openTargetForLimits(rt.limits);
+  rt.applyTarget(target);
+}
+
 function toggleHitObjectJoint(j: KhrVehicleJointsHandle, hit: THREE.Object3D | null): void {
-  j.toggleHitObject(hit);
+  toggleJointRuntime(j.resolveHitJoint(hit));
 }
 
 function TestPadSim({
