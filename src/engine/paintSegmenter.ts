@@ -1092,6 +1092,29 @@ export function knifeCutPolygon(
   const vProj = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
   const cProj = new THREE.Vector3();
   const occRay = new THREE.Ray();
+  const skinProbeRay = new THREE.Ray();
+  const skinProbeHit = new THREE.Vector3();
+  const isSideDoorCut =
+    dstPart.role === 'door_fl' || dstPart.role === 'door_fr' || dstPart.role === 'door_rl' || dstPart.role === 'door_rr';
+  const sideDoorSign: 1 | -1 = dstPart.role === 'door_fr' || dstPart.role === 'door_rr' ? -1 : 1;
+  session.geometry.computeBoundingBox();
+  const xSkinOrigin = Math.max(
+    Math.abs(session.geometry.boundingBox?.min.x ?? -1),
+    Math.abs(session.geometry.boundingBox?.max.x ?? 1),
+  ) + 0.6;
+  const seamWeldMap = new Map<string, [number, number, number]>();
+  const weldCutVert = (v: CutAttrVert) => {
+    const qx = Math.round(v.px * 1024);
+    const qy = Math.round(v.py * 1024);
+    const qz = Math.round(v.pz * 1024);
+    const k = `${qx},${qy},${qz}`;
+    const hit = seamWeldMap.get(k);
+    if (hit) {
+      v.px = hit[0]; v.py = hit[1]; v.pz = hit[2];
+    } else {
+      seamWeldMap.set(k, [v.px, v.py, v.pz]);
+    }
+  };
   let changed = 0;
 
   const isOccludedAtLocal = (lx: number, ly: number, lz: number, triIndex: number): { occluded: boolean; backfacing: boolean } => {
@@ -1164,6 +1187,65 @@ export function knifeCutPolygon(
         emitOriginalTri(t, oldId);
         continue;
       }
+    } else if (isSideDoorCut && session.bvh) {
+      // BVH outer-skin depth gate (`d_door = 0.14 m`) with lower-panel hull baseline to filter protruding side mirrors
+      const cx = oldCentroids[b3], cy = oldCentroids[b3 + 1], cz = oldCentroids[b3 + 2];
+      if (sideDoorSign * cx < 0.02 || (curPart && (curPart.role === 'seat' || curPart.role === 'steering_wheel' || curPart.role === 'wheel'))) {
+        emitOriginalTri(t, oldId);
+        continue;
+      }
+      const bbox = session.geometry.boundingBox;
+      const yLowRef = bbox ? bbox.min.y + (bbox.max.y - bbox.min.y) * 0.35 : cy;
+      skinProbeRay.origin.set(sideDoorSign * xSkinOrigin, yLowRef, cz);
+      skinProbeRay.direction.set(-sideDoorSign, 0, 0);
+      let colMinDist = Infinity;
+      session.bvh.shapecast({
+        intersectsBounds: (box) => skinProbeRay.intersectsBox(box),
+        intersectsTriangle: (tri, hitIdx) => {
+          const hp = session.parts.get(oldIds[hitIdx]);
+          if (hp && (!hp.visible || hp.role === 'mirror' || hp.role === 'wheel')) return false;
+          if (skinProbeRay.intersectTriangle(tri.a, tri.b, tri.c, false, skinProbeHit)) {
+            const d = skinProbeRay.origin.distanceTo(skinProbeHit);
+            if (d < colMinDist) colMinDist = d;
+          }
+          return false;
+        },
+      });
+      const colHullSignedX = Number.isFinite(colMinDist) ? xSkinOrigin - colMinDist : null;
+
+      skinProbeRay.origin.set(sideDoorSign * xSkinOrigin, cy, cz);
+      skinProbeRay.direction.set(-sideDoorSign, 0, 0);
+      const rayHits: number[] = [];
+      session.bvh.shapecast({
+        intersectsBounds: (box) => skinProbeRay.intersectsBox(box),
+        intersectsTriangle: (tri, hitIdx) => {
+          const hp = session.parts.get(oldIds[hitIdx]);
+          if (hp && (!hp.visible || hp.role === 'mirror' || hp.role === 'wheel')) return false;
+          if (skinProbeRay.intersectTriangle(tri.a, tri.b, tri.c, false, skinProbeHit)) {
+            rayHits.push(xSkinOrigin - skinProbeRay.origin.distanceTo(skinProbeHit));
+          }
+          return false;
+        },
+      });
+      if (rayHits.length === 0) {
+        emitOriginalTri(t, oldId);
+        continue;
+      }
+      rayHits.sort((a, b) => b - a);
+      let outerSignedX = rayHits[0]!;
+      if (colHullSignedX !== null && outerSignedX > colHullSignedX + 0.075) {
+        const behindMirror = rayHits.find((hx) => hx <= colHullSignedX + 0.075 && hx >= colHullSignedX - 0.16);
+        outerSignedX = behindMirror ?? colHullSignedX;
+      }
+      const minTriSignedX = Math.min(
+        sideDoorSign * oldPos[b9],
+        sideDoorSign * oldPos[b9 + 3],
+        sideDoorSign * oldPos[b9 + 6],
+      );
+      if (minTriSignedX < outerSignedX - 0.14) {
+        emitOriginalTri(t, oldId);
+        continue;
+      }
     }
 
     const ax = vProj[0].x, ay = vProj[0].y;
@@ -1228,8 +1310,14 @@ export function knifeCutPolygon(
     if (!pushedUndo) { pushPaintMeshUndo(session); pushedUndo = true; }
     const nx = oldTriNormals[b3], ny = oldTriNormals[b3 + 1], nz = oldTriNormals[b3 + 2];
     const matId = oldMatIds[t];
-    for (const ip of inPolys) emitPolyFan(ip, targetPartId, matId, nx, ny, nz);
-    for (const op of rem) emitPolyFan(op, oldId, matId, nx, ny, nz);
+    for (const ip of inPolys) {
+      for (const v of ip) weldCutVert(v);
+      emitPolyFan(ip, targetPartId, matId, nx, ny, nz);
+    }
+    for (const op of rem) {
+      for (const v of op) weldCutVert(v);
+      emitPolyFan(op, oldId, matId, nx, ny, nz);
+    }
     changed++;
   }
 

@@ -272,7 +272,16 @@ export function rigToKhrBundle(rig: BuiltVehicleRig, consumeRigRoot = false): Kh
         anchor2: [0, 0, 0],
         role: j.role,
       },
-      ...(j.breakawayImpulseNs > 0 ? { breakaway: { breakImpulseNs: j.breakawayImpulseNs } } : {}),
+      ...(j.breakawayImpulseNs > 0
+        ? {
+            breakaway: {
+              breakImpulseNs: j.breakawayImpulseNs,
+              ...(j.kind !== 'fixed' && j.role?.startsWith('door_')
+                ? { latchImpulseNs: Math.round(j.breakawayImpulseNs * 0.45) }
+                : {}),
+            },
+          }
+        : {}),
       object: jObj,
       role: j.role,
     });

@@ -22,7 +22,6 @@ export type HullPanelId =
   | 'nose' | 'hood' | 'fender_fl' | 'fender_fr'
   | 'cab' | 'door_fl' | 'door_fr' | 'door_rl' | 'door_rr'
   | 'bed_l' | 'bed_r' | 'rear_quarter_l' | 'rear_quarter_r' | 'trunk' | 'liftgate' | 'tail_corner_l' | 'tail_corner_r' | 'tailgate'
-  | 'apron'
   | 'windshield' | 'backlight' | 'glass_door_fl' | 'glass_door_fr' | 'glass_door_rl' | 'glass_door_rr' | 'glass_quarter_l' | 'glass_quarter_r';
 
 export const HULL_GLASS_IDS: ReadonlySet<HullPanelId> = new Set<HullPanelId>([
@@ -31,6 +30,7 @@ export const HULL_GLASS_IDS: ReadonlySet<HullPanelId> = new Set<HullPanelId>([
 
 export interface IndexedHull {
   spec: TruckSpec;
+  shape: HullShapeSpec;
   frame: MasterHullFrame;
   planes: TruckSlicePlanes;
   /** Shared vertex pool (outer skin). */
@@ -43,6 +43,10 @@ export interface IndexedHull {
   offsets: [number, number, number][];
   /** Radial wheel arches used to cut the lower body skin. */
   arches: readonly { cz: number; cy: number; r: number }[];
+  /** Upper Z boundary of rear backlight glass (leaves a cab header band matching the side roof rail height). */
+  zBacklightTop: number;
+  /** Vertical height of the cab roof header band above the side doors (m). */
+  cabHeaderHeightM: number;
   stations: number[];
   rows: { side: number; greenhouse: number; across: number; seamRow: number };
 }
@@ -302,15 +306,26 @@ export function buildArchetypeIndexedHull(
 
 export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = {}): IndexedHull {
   const bodyKind: HullBodyKind = spec.bodyKind ?? 'pickup';
-  const frame = resolveFrame(spec, options);
-  const planes = computeTruckSlicePlanes(spec);
   const { NS, NW, NG, NA1, NA2, maxStepM: maxStep, archSegs } = lodResolution(options.lod);
   const shape = resolveHullShape(options.shape);
+  const frame = resolveFrame(spec, {
+    ...options,
+    roofCrownM: shape.roofCrownM,
+    shoulderRadiusM: shape.shoulderRadiusM,
+  });
+  const shapeCtx = {
+    roofCrownM: shape.roofCrownM,
+    shoulderRadiusM: shape.shoulderRadiusM,
+    wheelRadius: frame.wheelRadius,
+    ySill: frame.ySill,
+    beltY: frame.beltY,
+    roofY: frame.roofY,
+  };
+  const basePlanes = computeTruckSlicePlanes(spec, shapeCtx);
   const t = spec.panelThicknessM;
   /** Thinnest side band allowed over an arch: the skin plus its inner offset must fit. */
   const minSkinBandM = 2 * t;
   const halfW = spec.widthM * 0.5;
-  const shutHalf = spec.rearDoors && planes.zRearDoorRear !== undefined ? DOOR_SHUT_LINE_M * 0.5 : 0;
 
   // ---- Profile functions (C1 plan-view barrel + vertical side belly + proportional hood/trunk seam taper) ----
   const halfL = Math.max(0.5, spec.lengthM * 0.5);
@@ -320,20 +335,20 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
   const planBarrelAt = (z: number): number => 0.014 * Math.cos(Math.PI * 0.5 * clamp(z / halfL, -1, 1));
   const xBeltAt = (z: number): number => {
     const barrel = planBarrelAt(z);
-    if (z >= planes.zCowl) {
-      const u = clamp((z - planes.zCowl) / Math.max(0.05, planes.zFront - planes.zCowl), 0, 1);
+    if (z >= basePlanes.zCowl) {
+      const u = clamp((z - basePlanes.zCowl) / Math.max(0.05, basePlanes.zFront - basePlanes.zCowl), 0, 1);
       return lerp(halfW, xNoseOut, smoothTaper(u)) + barrel * (1 - u);
     }
-    if (z <= planes.zCabBack) {
-      const u = clamp((planes.zCabBack - z) / Math.max(0.05, planes.zCabBack - planes.zRear), 0, 1);
+    if (z <= basePlanes.zCabBack) {
+      const u = clamp((basePlanes.zCabBack - z) / Math.max(0.05, basePlanes.zCabBack - basePlanes.zRear), 0, 1);
       return lerp(halfW, xTailOut, smoothTaper(u)) + barrel * (1 - u);
     }
     return halfW + barrel;
   };
-  const xSeamAt = (z: number): number => planes.xSeam * (xBeltAt(z) / Math.max(0.2, halfW));
+  const xSeamAt = (z: number): number => basePlanes.xSeam * (xBeltAt(z) / Math.max(0.2, halfW));
   const beltAt = (z: number): number => {
-    if (z >= planes.zCowl) return lerp(frame.beltY, frame.yNoseBelt, clamp((z - planes.zCowl) / Math.max(0.05, planes.zFront - planes.zCowl), 0, 1));
-    if (z <= planes.zCabBack) return lerp(frame.beltY, frame.yRearBelt, clamp((planes.zCabBack - z) / Math.max(0.05, planes.zCabBack - frame.zRearTop), 0, 1));
+    if (z >= basePlanes.zCowl) return lerp(frame.beltY, frame.yNoseBelt, clamp((z - basePlanes.zCowl) / Math.max(0.05, basePlanes.zFront - basePlanes.zCowl), 0, 1));
+    if (z <= basePlanes.zCabBack) return lerp(frame.beltY, frame.yRearBelt, clamp((basePlanes.zCabBack - z) / Math.max(0.05, basePlanes.zCabBack - frame.zRearTop), 0, 1));
     return frame.beltY;
   };
   const xOutAt = (z: number, y: number): number => {
@@ -373,6 +388,41 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
     return shape.characterLineDepthM * Math.exp(-u * u);
   };
   const wallXAt = (z: number, y: number): number => xOutAt(z, y) + creaseAt(z, y) + flareAt(z, y);
+
+  // Match rear cab CHMSL header height and 2-door pickup B-pillar width to the exact side roof header height above the door.
+  const crownRoof = Math.min(shape.roofCrownM, 0.25 * Math.max(0.05, frame.roofY - frame.ySill));
+  const yEdgeRoof = frame.roofY - crownRoof;
+  const rSRoof = Math.min(
+    shape.shoulderRadiusM,
+    0.5 * Math.max(0.02, yEdgeRoof - frame.ySill),
+    0.5 * wallXAt(frame.zRoofRear, yEdgeRoof),
+  );
+  const yWallTopRoof = yEdgeRoof - rSRoof;
+  const cabHeaderHeightM = qMm(frame.roofY - yWallTopRoof);
+
+  const blSpanZ = frame.zRoofRear - basePlanes.zCabBack;
+  const ghSpanFull = Math.max(0.05, frame.roofY - frame.beltY);
+  const rawBacklightTopZ =
+    blSpanZ > 0.012 && yWallTopRoof > frame.beltY + 0.04
+      ? qMm(lerp(basePlanes.zCabBack, frame.zRoofRear, clamp((yWallTopRoof - frame.beltY) / ghSpanFull, 0.15, 0.995)))
+      : frame.zRoofRear;
+  const zBacklightTop =
+    frame.zRoofRear - rawBacklightTopZ >= 0.001 && rawBacklightTopZ - basePlanes.zCabBack >= 0.015
+      ? rawBacklightTopZ
+      : frame.zRoofRear;
+
+  const zDoorRearAligned =
+    spec.id === 'pickup-2door' && !spec.rearDoors
+      ? qMm(
+          clamp(
+            frame.zRoofRear + cabHeaderHeightM,
+            basePlanes.zCabBack + cabHeaderHeightM,
+            basePlanes.zCowl - 0.36,
+          ),
+        )
+      : basePlanes.zDoorRear;
+  const planes: TruckSlicePlanes = { ...basePlanes, zDoorRear: zDoorRearAligned };
+  const shutHalf = spec.rearDoors && planes.zRearDoorRear !== undefined ? DOOR_SHUT_LINE_M * 0.5 : 0;
   const rearDeckCrown = bodyKind === 'pickup' ? 0 : shape.hoodCrownM * 0.65;
   const crownAt = (z: number): number => {
     if (z >= planes.zCowl) return shape.hoodCrownM;
@@ -410,6 +460,7 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
 
   const seamStations: number[] = [
     planes.zTailCorner, planes.zCabBack, planes.zCowl, frame.zRoofFront, frame.zRoofRear,
+    ...(zBacklightTop < frame.zRoofRear - 1e-4 ? [zBacklightTop] : []),
     ...(planes.zRearDoorRear !== undefined ? [planes.zRearDoorRear] : []),
     ...(shutHalf > 0 ? [planes.zDoorRear - shutHalf, planes.zDoorRear + shutHalf] : [planes.zDoorRear]),
   ];
@@ -525,7 +576,8 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
       const doorBand = sideBand || (greenBand && zm < planes.zCowl);
       const inside = r >= seamRow; // inboard of the pillars
       if (inside && zm > frame.zRoofFront) return 'windshield';
-      if (inside && zm < frame.zRoofRear) return 'backlight';
+      if (inside && zm < zBacklightTop) return 'backlight';
+      if (inside && zm < frame.zRoofRear) return bodyKind === 'minivan' || bodyKind === 'suv' ? 'liftgate' : 'cab';
       // Door glass is framed on all 4 sides by painted stiles + lower sill bar + upper header bar.
       if (greenBand && zm > planes.zDoorRear) {
         if (greenGlass && zFrontWinFront - zFrontWinRear > 0.14 && zm > zFrontWinRear && zm < zFrontWinFront) {
@@ -628,27 +680,6 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
   }
   capFull(stations.length - 1, 'nose', 1);
 
-  // Wheelhouse & sill apron: mates flush against the inner skin of the lower arch/sill edge (`|p[0]| - t`)
-  // with zero air gap above the tire and zero protrusion past the outer fender/bed wall.
-  for (const side of [0, 1] as const) {
-    const sign = side === 0 ? 1 : -1;
-    const xIn = qMm(sign * frame.xWellIn);
-    const outerLip: number[] = [];
-    const innerBot: number[] = [];
-    for (let s = 0; s < stations.length; s++) {
-      const p = positions[idx[side][s][0]];
-      const flushInnerAbsX = Math.max(frame.xWellIn + 0.012, Math.abs(p[0]) - t);
-      const flushY = Math.min(beltAt(p[2]) - t * 1.25, p[1]);
-      outerLip.push(positions.push([qMm(sign * flushInnerAbsX), qMm(flushY), p[2]]) - 1);
-      innerBot.push(positions.push([xIn, qMm(flushY), p[2]]) - 1);
-    }
-    for (let s = 0; s + 1 < stations.length; s++) {
-      const a = outerLip[s], b = innerBot[s], c = innerBot[s + 1], d = outerLip[s + 1];
-      if (side === 0) { pushTri(a, c, b, 'apron'); pushTri(a, d, c, 'apron'); }
-      else { pushTri(a, b, c, 'apron'); pushTri(a, c, d, 'apron'); }
-    }
-  }
-
   // ---- Shared mitered offsets ----
   const normals: [number, number, number][][] = positions.map(() => []);
   for (const tri of triangles) {
@@ -661,7 +692,8 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
   const offsets = normals.map((fns) => computeUnitThicknessOffset(fns));
 
   return {
-    spec, frame, planes, positions, triangles, faceTags, offsets, arches, stations,
+    spec, shape, frame, planes, positions, triangles, faceTags, offsets, arches,
+    zBacklightTop, cabHeaderHeightM, stations,
     rows: { side: NS, greenhouse: NG, across: NA1 + NA2, seamRow },
   };
 }

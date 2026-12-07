@@ -10,7 +10,13 @@ import {
   triangulateCoplanarShapeToFaces3D,
   type Triangle3D,
 } from './shapeCad';
-import { DOOR_SHUT_LINE_M, computeTruckSlicePlanes, type TruckSpec } from './truckSpec';
+import {
+  DOOR_SHUT_LINE_M,
+  computeCabHeaderMetrics,
+  computeTruckSlicePlanes,
+  type SlicePlaneShapeContext,
+  type TruckSpec,
+} from './truckSpec';
 
 export interface MasterHullFrame {
   wheelRadius: number;
@@ -33,6 +39,8 @@ export interface MasterHullFrame {
 
 export interface MasterHullOptions extends Partial<MasterHullFrame> {
   moonroof?: boolean;
+  roofCrownM?: number;
+  shoulderRadiusM?: number;
 }
 
 export interface WheelArchCut {
@@ -75,7 +83,6 @@ function uniqueSorted(values: readonly number[], eps = 1e-7): number[] {
 }
 
 export function resolveFrame(spec: TruckSpec, options: MasterHullOptions): MasterHullFrame {
-  const planes = computeTruckSlicePlanes(spec);
   const wheelRadius = options.wheelRadius ?? 0.36;
   const wheelWidth = options.wheelWidth ?? 0.24;
   const hubY = options.hubY ?? -wheelRadius;
@@ -89,6 +96,16 @@ export function resolveFrame(spec: TruckSpec, options: MasterHullOptions): Maste
     ySill + 13 * spec.panelThicknessM,
   );
   const roofY = options.roofY ?? Math.max(contactY + spec.roofY, beltY + 13 * spec.panelThicknessM);
+  const shapeCtx: SlicePlaneShapeContext = {
+    roofCrownM: options.roofCrownM,
+    shoulderRadiusM: options.shoulderRadiusM,
+    wheelRadius,
+    ySill,
+    beltY,
+    roofY,
+    xRoofOut: options.xRoofOut,
+  };
+  const planes = computeTruckSlicePlanes(spec, shapeCtx);
   const hoodRun = planes.zFront - planes.zCowl;
   const yNoseBelt = options.yNoseBelt ?? Math.max(
     ySill + 8 * spec.panelThicknessM,
@@ -116,18 +133,22 @@ export function resolveFrame(spec: TruckSpec, options: MasterHullOptions): Maste
   // The roof must always reach back past the last door's rear edge (positive C-pillar width),
   // otherwise shallow backlight angles fold the door corner / cab side into a bow-tie.
   const zLastDoorRear = planes.zRearDoorRear ?? planes.zDoorRear;
+  const minCPillarZ = spec.id === 'pickup-2door' && !spec.rearDoors
+    ? Math.min(0.05, computeCabHeaderMetrics(spec, shapeCtx).cabHeaderHeightM)
+    : 0.05;
   const zRoofRear = Math.min(
     options.zRoofRear ?? Math.min(zRoofFront - 0.24, planes.zCabBack + backlightRun),
-    zLastDoorRear - 0.05,
+    zLastDoorRear - minCPillarZ,
   );
   const halfW = spec.widthM * 0.5;
   const xRoofOut = options.xRoofOut ?? Math.max(
     0.28,
     halfW - greenhouseH * Math.tan(THREE.MathUtils.degToRad(spec.tumblehomeDeg)),
   );
-  const xWellIn = options.xWellIn ?? Math.max(
-    0.16,
-    Math.min(planes.xSeam - 0.02, halfW - wheelWidth - 0.03),
+  const tireInboardLimit = Math.max(0.14, halfW - wheelWidth * 0.92 - 0.012);
+  const xWellIn = options.xWellIn ?? Math.min(
+    tireInboardLimit,
+    Math.max(0.16, Math.min(planes.xSeam - 0.02, halfW - wheelWidth - 0.03)),
   );
   const maxTailRun = Math.max(0, planes.zCabBack - planes.zRear - 0.12);
   const tailRun = clamp(
@@ -204,7 +225,11 @@ function archPoints(
 /** Builds one arch-cut, station-lofted outer surface shared by every pickup panel. */
 export function buildMasterOuterHull(spec: TruckSpec, options: MasterHullOptions = {}): MasterHull {
   const frame = resolveFrame(spec, options);
-  const planes = computeTruckSlicePlanes(spec);
+  const planes = computeTruckSlicePlanes(spec, {
+    roofCrownM: options.roofCrownM,
+    shoulderRadiusM: options.shoulderRadiusM,
+    wheelRadius: options.wheelRadius,
+  });
   const rArch = frame.wheelRadius + 0.02;
   const arches = [
     archPoints('rear', spec.rearAxleZ, frame.hubY, rArch, frame.ySill),

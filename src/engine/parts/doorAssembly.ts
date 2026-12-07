@@ -215,6 +215,7 @@ export function buildDoorAssemblies(ctx: VehicleBuildContext): void {
     const handleX = s * surface.wallXAt(handleZ, handleY);
     doorGroup.add(
       buildFlushDoorHandle(`door_handle_${side}`, `IK_DoorHandle_${side.toUpperCase()}`, handleX, handleY, handleZ, piv, s),
+      makeSocket(`Socket_Latch_Door${side.toUpperCase()}`, [handleX - s * (wallT * 0.5) - piv[0], handleY - piv[1], planes.zDoorRear + 0.015 - piv[2]]),
     );
 
     // Swept corner-sail aerodynamic side mirror mounted near the front beltline corner
@@ -330,6 +331,7 @@ export function buildDoorAssemblies(ctx: VehicleBuildContext): void {
       const rHandleX = s * surface.wallXAt(rHandleZ, rHandleY);
       doorGroup.add(
         buildFlushDoorHandle(`door_handle_${side}`, `IK_DoorHandle_${side.toUpperCase()}`, rHandleX, rHandleY, rHandleZ, piv, s),
+        makeSocket(`Socket_Latch_Door${side.toUpperCase()}`, [rHandleX - s * (wallT * 0.5) - piv[0], rHandleY - piv[1], zRearDoorBack + 0.015 - piv[2]]),
       );
       void rSpanZ;
 

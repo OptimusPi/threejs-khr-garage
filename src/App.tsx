@@ -170,7 +170,7 @@ export default function App() {
   const [evoDesiredSeed, setEvoDesiredSeed] = useState(() => dailyCourseSeed().courseSeed);
   const evoClientRef = useRef<EvoRoomClient | null>(null);
   const pendingArenaSpliceRef = useRef<string | null>(null);
-  const [groundOffsets, setGroundOffsets] = useState<PartOffsetMap>(() => savedProject?.partOffsets ?? {});
+  const [groundOffsets, setGroundOffsets] = useState<PartOffsetMap>({});
   const [selectedPartName, setSelectedPartName] = useState<string | null>(null);
   const [doorsOpen, setDoorsOpen] = useState(false), [windowsOpen, setWindowsOpen] = useState(false), [flipped, setFlipped] = useState(false), [xray, setXray] = useState(false);
   const [showPhysicsOverlays, setShowPhysicsOverlays] = useState(false), [showIkDots, setShowIkDots] = useState(false);
@@ -221,9 +221,8 @@ export default function App() {
 
   const [rig, setRig] = useState<BuiltVehicleRig>(() => {
     const initialLoadout = savedProject?.loadout ?? initUrl.loadout;
-    const initialOffsets = savedProject?.partOffsets ?? {};
     syncLiveLoadout(initialLoadout, true);
-    syncLivePartOffsets(initialOffsets, true);
+    syncLivePartOffsets({}, true);
     try {
       return ensureLiveRigReady(null);
     } catch {
@@ -395,7 +394,7 @@ export default function App() {
     void loadSavedGarageProjectAsync().then((doc) => {
       if (!doc) return;
       if (!doc.nativeKhrCar && !doc.paintSession && !doc.traceState) return;
-      return applyProjectDocument(doc);
+      return applyProjectDocument({ ...doc, partOffsets: {} });
     }).catch((err) => {
       setStatusMessage(`Project restore warning: ${err instanceof Error ? err.message : String(err)}`);
     });
@@ -403,7 +402,7 @@ export default function App() {
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      void saveGarageProjectIdb(buildCurrentProjectPayload()).then((res) => {
+      void saveGarageProjectIdb({ ...buildCurrentProjectPayload(), partOffsets: {} }).then((res) => {
         if (!res.ok && res.reason) {
           setStatusMessage(`Auto-save warning: ${res.reason}`);
         }

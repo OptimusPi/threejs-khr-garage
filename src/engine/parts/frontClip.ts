@@ -11,36 +11,57 @@ import {
   type Vec2,
   type Vec3,
 } from '../cad';
-import { r3, U, type StationGrid, type VehicleBuildContext } from './buildContext';
+import { computePickupBedEnvelope, r3, U, type StationGrid, type VehicleBuildContext } from './buildContext';
 
-function buildUnifiedChassisShell(
+function buildUnifiedChassisStructures(
   g: StationGrid,
   hull: VehicleBuildContext['hull'],
   surface: VehicleBuildContext['surface'],
-  zStart: number,
-  zEnd: number,
+  isPickup: boolean,
   floorT: number,
   mat: THREE.Material,
   flatShading: boolean,
-): THREE.Mesh {
+): THREE.Mesh[] {
   const { floorY, ySill, xWellIn, wallT } = g;
+  const planes = hull.planes;
+  const pickupBed = isPickup ? computePickupBedEnvelope(hull, surface) : null;
+  const zStart = pickupBed ? r3(pickupBed.z0 + 0.006) : r3(planes.zRear + 0.006);
+  const zEnd = r3(planes.zFront - 0.006);
   const xFloorEdge = (z: number): number => Math.max(xWellIn + 0.02, surface.wallXAt(z, ySill) - wallT * 0.6);
-  // Sample the exact same stations & wheel-arch bottom profile as `IndexedHull` so zero gaps or overlaps occur.
-  const skinPts = hull.stations
-    .filter((z) => z >= zStart - 1e-4 && z <= zEnd + 1e-4)
-    .map((z) => ({ z, y: surface.bottomAt(z) }));
+
+  const rawStops = [
+    zStart,
+    ...hull.stations.filter((z) => z > zStart + 0.004 && z < zEnd - 0.004),
+    ...(pickupBed ? pickupBed.stops.map((s) => s.z) : []),
+    planes.zCabBack,
+    planes.zCowl,
+    zEnd,
+  ]
+    .filter((z) => z >= zStart - 1e-5 && z <= zEnd + 1e-5)
+    .sort((a, b) => a - b);
+  const zStops: number[] = [];
+  for (const z of rawStops) {
+    const qz = r3(z);
+    if (zStops.length === 0 || qz - zStops[zStops.length - 1]! >= 0.004) {
+      zStops.push(qz);
+    } else if (Math.abs(qz - zEnd) < 1e-5) {
+      zStops[zStops.length - 1] = qz;
+    }
+  }
+
+  const skinPts = zStops.map((z) => ({ z, y: surface.bottomAt(z) }));
   const eps = 1e-4;
   const lifted = (y: number) => y > ySill + eps;
-  const xCeil = (z: number, y: number): number => Math.max(xWellIn + 0.012, Math.min(xFloorEdge(z), surface.wallXAt(z, y) - wallT));
 
-  const centerFaces: ShellFace[] = [];
-  const leftFaces: ShellFace[] = [];
+  const floorCenterFaces: ShellFace[] = [];
+  const floorSideFacesL: ShellFace[] = [];
+  const archFacesL: ShellFace[] = [];
 
   for (let i = 0; i + 1 < skinPts.length; i++) {
     const p0 = skinPts[i]!;
     const p1 = skinPts[i + 1]!;
     if (p1.z - p0.z < eps) continue;
-    centerFaces.push([
+    floorCenterFaces.push([
       [-xWellIn, floorY, p0.z],
       [xWellIn, floorY, p0.z],
       [xWellIn, floorY, p1.z],
@@ -52,7 +73,7 @@ function buildUnifiedChassisShell(
     const xf0 = xFloorEdge(p0.z);
     const xf1 = xFloorEdge(p1.z);
     if (!up0 && !up1) {
-      leftFaces.push([
+      floorSideFacesL.push([
         [xWellIn, floorY, p0.z],
         [xf0, floorY, p0.z],
         [xf1, floorY, p1.z],
@@ -63,44 +84,113 @@ function buildUnifiedChassisShell(
 
     const y0 = up0 ? p0.y : ySill;
     const y1 = up1 ? p1.y : ySill;
-    leftFaces.push([
-      [xWellIn, y0, p0.z],
-      [xCeil(p0.z, y0), y0, p0.z],
-      [xCeil(p1.z, y1), y1, p1.z],
-      [xWellIn, y1, p1.z],
-    ]);
-    leftFaces.push([
-      [xWellIn, floorY, p0.z],
-      [xWellIn, y0, p0.z],
-      [xWellIn, y1, p1.z],
-      [xWellIn, floorY, p1.z],
-    ]);
-    if (!up0) {
-      leftFaces.push([
-        [xWellIn, floorY, p0.z],
-        [xf0, floorY, p0.z],
-        [xCeil(p0.z, ySill), ySill, p0.z],
-        [xWellIn, ySill, p0.z],
+    const zm = 0.5 * (p0.z + p1.z);
+    if (pickupBed && zm < planes.zCabBack) {
+      // Under a pickup bed, `bed_tub` owns the inboard boxed wheelhouse; seal the outer cavity
+      // from `xLinerTuck` (`xLinerTuck + linerT <= xWall - 2 mm`, strictly disjoint from `bed_tub_shell`)
+      // out into the mid-wall of `truckbed_side_l/r`, plus a vertical off-peak closure skirt up to
+      // `tubBottomYAt(z) - 2 mm` so zero daylight leaks along the sloped arch quarters.
+      const xTuck = pickupBed.xLinerTuck;
+      const yL0 = r3(Math.min(g.beltY - wallT - 0.004, y0 + 0.004));
+      const yL1 = r3(Math.min(g.beltY - wallT - 0.004, y1 + 0.004));
+      const xOut0 = r3(Math.max(xTuck + 0.010, surface.wallXAt(p0.z, yL0) - wallT * 0.45));
+      const xOut1 = r3(Math.max(xTuck + 0.010, surface.wallXAt(p1.z, yL1) - wallT * 0.45));
+      archFacesL.push([
+        [xTuck, yL0, p0.z],
+        [xOut0, yL0, p0.z],
+        [xOut1, yL1, p1.z],
+        [xTuck, yL1, p1.z],
       ]);
+
+      const ySkirt0 = r3(
+        Math.min(pickupBed.railLipYAt(p0.z), Math.max(yL0, pickupBed.tubBottomYAt(p0.z) - 0.004)),
+      );
+      const ySkirt1 = r3(
+        Math.min(pickupBed.railLipYAt(p1.z), Math.max(yL1, pickupBed.tubBottomYAt(p1.z) - 0.004)),
+      );
+      const hasS0 = ySkirt0 > yL0 + 1e-3;
+      const hasS1 = ySkirt1 > yL1 + 1e-3;
+      if (hasS0 && hasS1) {
+        archFacesL.push([
+          [xTuck, yL0, p0.z],
+          [xTuck, yL1, p1.z],
+          [xTuck, ySkirt1, p1.z],
+          [xTuck, ySkirt0, p0.z],
+        ]);
+      } else if (hasS0) {
+        archFacesL.push([
+          [xTuck, yL0, p0.z],
+          [xTuck, yL1, p1.z],
+          [xTuck, ySkirt0, p0.z],
+        ]);
+      } else if (hasS1) {
+        archFacesL.push([
+          [xTuck, yL0, p0.z],
+          [xTuck, yL1, p1.z],
+          [xTuck, ySkirt1, p1.z],
+        ]);
+      }
+      continue;
     }
-    if (!up1) {
-      leftFaces.push([
-        [xf1, floorY, p1.z],
-        [xWellIn, floorY, p1.z],
-        [xWellIn, ySill, p1.z],
-        [xCeil(p1.z, ySill), ySill, p1.z],
+
+    const yA0 = r3(Math.min(g.beltY - wallT - 0.004, up0 ? y0 + 0.004 : ySill));
+    const yA1 = r3(Math.min(g.beltY - wallT - 0.004, up1 ? y1 + 0.004 : ySill));
+    const xArchOut0 = r3(Math.max(xWellIn + 0.012, surface.wallXAt(p0.z, yA0) - wallT * 0.5));
+    const xArchOut1 = r3(Math.max(xWellIn + 0.012, surface.wallXAt(p1.z, yA1) - wallT * 0.5));
+    archFacesL.push([
+      [xWellIn, yA0, p0.z],
+      [xArchOut0, yA0, p0.z],
+      [xArchOut1, yA1, p1.z],
+      [xWellIn, yA1, p1.z],
+    ]);
+    const yArchWallBot = r3(ySill - 0.002);
+    const upA0 = yA0 > yArchWallBot + eps;
+    const upA1 = yA1 > yArchWallBot + eps;
+    if (upA0 && upA1) {
+      archFacesL.push([
+        [xWellIn, yArchWallBot, p0.z],
+        [xWellIn, yA0, p0.z],
+        [xWellIn, yA1, p1.z],
+        [xWellIn, yArchWallBot, p1.z],
+      ]);
+    } else if (upA1) {
+      archFacesL.push([
+        [xWellIn, yArchWallBot, p0.z],
+        [xWellIn, yA1, p1.z],
+        [xWellIn, yArchWallBot, p1.z],
+      ]);
+    } else if (upA0) {
+      archFacesL.push([
+        [xWellIn, yArchWallBot, p0.z],
+        [xWellIn, yA0, p0.z],
+        [xWellIn, yArchWallBot, p1.z],
       ]);
     }
   }
 
-  return quadShellPart(
-    'chassis_pan',
-    [...centerFaces, ...leftFaces, ...mirrorFacesX(leftFaces)],
-    floorT,
-    mat,
-    'chassis',
-    flatShading,
-  );
+  const meshes: THREE.Mesh[] = [
+    quadShellPart(
+      'chassis_pan',
+      [...floorCenterFaces, ...floorSideFacesL, ...mirrorFacesX(floorSideFacesL)],
+      Math.max(0.01, floorT - 0.0015),
+      mat,
+      'chassis',
+      flatShading,
+    ),
+  ];
+  if (archFacesL.length > 0) {
+    meshes.push(
+      quadShellPart(
+        'chassis_wheelhouses',
+        [...archFacesL, ...mirrorFacesX(archFacesL)],
+        wallT * 0.75,
+        mat,
+        'chassis',
+        flatShading,
+      ),
+    );
+  }
+  return meshes;
 }
 
 /** Builds underbody chassis + inset wheelhouse apron, front bumper, grille, headlights, hood, fenders, rockers, and optional flares. */
@@ -108,18 +198,18 @@ export function buildFrontClipAndChassis(ctx: VehicleBuildContext): void {
   const {
     spec, loadout, grid, hull, surface, mats, flatShading, chassisGroup,
     joints, wallT, floorT, bumperDepthM, flareExtraW, bumpWidthScale, bumpImpulseScale,
-    fasciaDepth, grilleHalfW, registerPart, buildHullPanelMesh, tireTangentY, makeSocket,
+    fasciaDepth, grilleHalfW, isPickup, registerPart, buildHullPanelMesh, tireTangentY, makeSocket,
   } = ctx;
-  const { W, floorY, ySill, beltY, yNoseBelt, zFront, zRear, xOut, xSill, xSeamFront, axlesZ } = grid;
+  const { W, floorY, ySill, beltY, yNoseBelt, zFront, xOut, xSill, xSeamFront, axlesZ } = grid;
   const planes = hull.planes;
 
-  // 1. Unified 6 cm Chassis + inset wheelhouse apron
+  // 1. Unified 6 cm Chassis floor pan + slim 15 mm front/quarter wheelhouse liners (no duplicate apron)
   const chassisMat = mats.panel('chassis');
   const underbody = new THREE.Group();
   underbody.name = 'chassis';
-  underbody.add(buildUnifiedChassisShell(grid, hull, surface, zRear, zFront, floorT, chassisMat, flatShading));
-  const apronMesh = buildHullPanelMesh('chassis_apron', 'apron', chassisMat, [0, 0, 0], wallT * 0.75);
-  if (apronMesh) underbody.add(apronMesh);
+  for (const m of buildUnifiedChassisStructures(grid, hull, surface, isPickup, floorT, chassisMat, flatShading)) {
+    underbody.add(m);
+  }
   chassisGroup.add(underbody);
   registerPart('chassis', underbody, spec.baseMassKg * 0.34, [0, floorY + floorT * 0.5, 0]);
 
@@ -319,35 +409,45 @@ export function buildFrontClipAndChassis(ctx: VehicleBuildContext): void {
     });
   }
 
-  // 6. Rocker Sills (clean structured quads spanning between wheel arches)
+  // 6. Rocker Sills (sampled at every hull station so top edge matches lower body skin to 0 mm)
   {
     const sortedArchesAsc = [...hull.arches].sort((a, b) => a.cz - b.cz);
     const rockerFacesL: ShellFace[] = [];
-    let rCursor = planes.zRear;
+    const zRearLimit = planes.zRear + 0.006;
+    const zFrontLimit = planes.zFront - 0.006;
+    let rCursor = zRearLimit;
     const pushRockerSegment = (zA: number, zB: number) => {
-      const stops = [zA];
-      if (planes.zCabBack > zA + 1e-4 && planes.zCabBack < zB - 1e-4) stops.push(planes.zCabBack);
-      if (planes.zCowl > zA + 1e-4 && planes.zCowl < zB - 1e-4) stops.push(planes.zCowl);
-      stops.push(zB);
+      const rawStops = [
+        zA,
+        ...hull.stations.filter((z) => z > zA + 1e-4 && z < zB - 1e-4),
+        zB,
+      ].sort((a, b) => a - b);
+      const stops: number[] = [];
+      for (const z of rawStops) {
+        if (stops.length === 0 || z - stops[stops.length - 1]! > 1e-4) stops.push(z);
+      }
       for (let i = 0; i + 1 < stops.length; i++) {
         const za = stops[i]!;
         const zb = stops[i + 1]!;
-        if (zb - za < 0.008) continue;
+        if (zb - za < 0.004) continue;
+        const xSillA = r3(surface.wallXAt(za, ySill));
+        const xSillB = r3(surface.wallXAt(zb, ySill));
+        const yRockerBot = floorY + 0.0015;
         rockerFacesL.push([
-          [surface.wallXAt(za, floorY), floorY, za],
-          [surface.wallXAt(za, ySill), ySill, za],
-          [surface.wallXAt(zb, ySill), ySill, zb],
-          [surface.wallXAt(zb, floorY), floorY, zb],
+          [xSillA, yRockerBot, r3(za)],
+          [xSillA, ySill, r3(za)],
+          [xSillB, ySill, r3(zb)],
+          [xSillB, yRockerBot, r3(zb)],
         ]);
       }
     };
     for (const a of sortedArchesAsc) {
       const halfSpan = a.r > Math.max(0, ySill - a.cy) ? Math.sqrt(Math.max(0, a.r * a.r - Math.max(0, ySill - a.cy) ** 2)) : 0;
-      const zStop = Math.min(planes.zFront, Math.max(rCursor, a.cz - halfSpan));
+      const zStop = Math.min(zFrontLimit, Math.max(rCursor, a.cz - halfSpan));
       if (zStop - rCursor > 0.01) pushRockerSegment(rCursor, zStop);
-      rCursor = Math.min(planes.zFront, Math.max(rCursor, a.cz + halfSpan));
+      rCursor = Math.min(zFrontLimit, Math.max(rCursor, a.cz + halfSpan));
     }
-    if (planes.zFront - rCursor > 0.01) pushRockerSegment(rCursor, planes.zFront);
+    if (zFrontLimit - rCursor > 0.01) pushRockerSegment(rCursor, zFrontLimit);
     if (rockerFacesL.length > 0) {
       const rockerMat = mats.panel('rocker');
       const rL = quadShellPart('rocker_l', rockerFacesL, wallT, rockerMat, 'static_part', flatShading);

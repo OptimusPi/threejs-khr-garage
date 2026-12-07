@@ -12,11 +12,17 @@ import { Ecctrl, type EcctrlHandle, type EcctrlUserDataType } from '@pinkaphant/
 import { computed, signal } from '@preact/signals-core';
 import { Container, Text, withOpacity } from '@react-three/uikit';
 import {
+  DOOR_DETENT_STATE,
+  DOOR_LATCH_CLOSE_TOL_RAD,
+  applyClosedLatch,
+  applyDoorDetentState,
   closedTargetForLimits,
   cloneKhrBundle,
+  computeDoorSlamTorqueImpulse,
   disposeKhrBundle,
   isJointOpen,
   openTargetForLimits,
+  type DoorDetentState,
   type JointRuntime,
   type KhrAssetBundle,
 } from '@khr3/core';
@@ -86,11 +92,13 @@ const footOutwardDir = new THREE.Vector3();
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const slugPool = 6, slugSpeed = 65;
 const DOOR_ENTER_MAX_DIST = 2.8;
+const DOOR_ENTRY_CLEAR_ANGLE_RAD = 0.75;
 const FOOT_CAPSULE_HALF_HEIGHT = 0.36;
 const FOOT_CAPSULE_RADIUS = 0.24;
 const FOOT_FLOAT_HEIGHT = 0.28;
-const slugUserData = { ecctrl: { excludeVehicleRay: true } } satisfies EcctrlUserDataType;
-const footUserData = { ecctrl: { excludeVehicleRay: true } } satisfies EcctrlUserDataType;
+const slamTorqueScratch: [number, number, number] = [0, 0, 0];
+const slugUserData = { ecctrl: { excludeRay: true, excludeVehicleRay: true } } satisfies EcctrlUserDataType;
+const footUserData = { ecctrl: { excludeRay: true, excludeVehicleRay: true } } satisfies EcctrlUserDataType;
 
 const footPromptVisibleSignal = signal(false);
 const footPromptTextSignal = signal('[E] Enter Vehicle');
@@ -219,25 +227,94 @@ function PilotBody({ ecctrlRef }: { ecctrlRef: React.RefObject<EcctrlHandle | nu
   );
 }
 
-function setRolePrefixOpen(j: KhrVehicleJointsHandle, rolePrefix: string, open: boolean): void {
+function isRevoluteSideDoor(rt: JointRuntime): boolean {
+  return (
+    rt.kind === 'revolute' &&
+    (rt.role === 'door_fl' || rt.role === 'door_fr' || rt.role === 'door_rl' || rt.role === 'door_rr')
+  );
+}
+
+function findDriverDoorRuntime(j: KhrVehicleJointsHandle | null): JointRuntime | null {
+  if (!j) return null;
+  for (const name of j.jointNames) {
+    const rt = j.getJointRuntime(name);
+    if (rt && !rt.detached && rt.role === 'door_fl' && rt.limits) return rt;
+  }
+  return null;
+}
+
+function driveDoorToDetent(
+  rt: JointRuntime,
+  detent: DoorDetentState,
+  detentMap: Map<string, DoorDetentState>,
+  pendingSlamSet: Set<string>,
+): void {
+  if (rt.detached || !rt.limits) return;
+  detentMap.set(rt.nodeName, detent);
+  if (!isRevoluteSideDoor(rt)) {
+    rt.applyTarget(detent === DOOR_DETENT_STATE.LATCHED ? closedTargetForLimits(rt.limits) : openTargetForLimits(rt.limits));
+    return;
+  }
+  const closed = closedTargetForLimits(rt.limits);
+  const wasOpen = Math.abs(rt.getCoordinate() - closed) > DOOR_LATCH_CLOSE_TOL_RAD;
+  applyDoorDetentState(rt, detent);
+  if (detent === DOOR_DETENT_STATE.LATCHED && wasOpen) {
+    pendingSlamSet.add(rt.nodeName);
+  } else {
+    pendingSlamSet.delete(rt.nodeName);
+  }
+}
+
+function setRolePrefixOpen(
+  j: KhrVehicleJointsHandle,
+  rolePrefix: string,
+  open: boolean,
+  detentMap: Map<string, DoorDetentState>,
+  pendingSlamSet: Set<string>,
+): void {
   for (const name of j.jointNames) {
     const rt = j.getJointRuntime(name);
     if (!rt || rt.detached || !rt.limits || !rt.drive || rt.drive.stiffness === undefined) continue;
     if (!rt.role?.startsWith(rolePrefix)) continue;
-    if (isJointOpen(rt) !== open) {
+    if (isRevoluteSideDoor(rt)) {
+      const targetDetent = open ? DOOR_DETENT_STATE.OPEN_DETENT : DOOR_DETENT_STATE.LATCHED;
+      if (detentMap.get(rt.nodeName) !== targetDetent || isJointOpen(rt) !== open) {
+        driveDoorToDetent(rt, targetDetent, detentMap, pendingSlamSet);
+      }
+    } else if (isJointOpen(rt) !== open) {
       rt.applyTarget(open ? openTargetForLimits(rt.limits) : closedTargetForLimits(rt.limits));
     }
   }
 }
 
-function toggleJointRuntime(rt: JointRuntime | null | undefined): void {
+function cycleJointRuntimeDetent(
+  rt: JointRuntime | null | undefined,
+  detentMap: Map<string, DoorDetentState>,
+  pendingSlamSet: Set<string>,
+): void {
   if (!rt || rt.detached || !rt.limits || !rt.drive || rt.drive.stiffness === undefined) return;
+  if (isRevoluteSideDoor(rt)) {
+    const cur = detentMap.get(rt.nodeName) ?? (isJointOpen(rt) ? DOOR_DETENT_STATE.OPEN_DETENT : DOOR_DETENT_STATE.LATCHED);
+    const next: DoorDetentState =
+      cur === DOOR_DETENT_STATE.LATCHED
+        ? DOOR_DETENT_STATE.AJAR_CLICK
+        : cur === DOOR_DETENT_STATE.AJAR_CLICK
+          ? DOOR_DETENT_STATE.OPEN_DETENT
+          : DOOR_DETENT_STATE.LATCHED;
+    driveDoorToDetent(rt, next, detentMap, pendingSlamSet);
+    return;
+  }
   const target = isJointOpen(rt) ? closedTargetForLimits(rt.limits) : openTargetForLimits(rt.limits);
   rt.applyTarget(target);
 }
 
-function toggleHitObjectJoint(j: KhrVehicleJointsHandle, hit: THREE.Object3D | null): void {
-  toggleJointRuntime(j.resolveHitJoint(hit));
+function toggleHitObjectJoint(
+  j: KhrVehicleJointsHandle,
+  hit: THREE.Object3D | null,
+  detentMap: Map<string, DoorDetentState>,
+  pendingSlamSet: Set<string>,
+): void {
+  cycleJointRuntimeDetent(j.resolveHitJoint(hit), detentMap, pendingSlamSet);
 }
 
 function TestPadSim({
@@ -320,8 +397,15 @@ function TestPadSim({
   const joints = useRef<KhrVehicleJointsHandle>(null);
   const ecctrlRef = useRef<EcctrlHandle>(null);
   const [controlMode, setControlMode] = useState<'drive' | 'foot'>('drive');
-  const [footSpawn, setFootSpawn] = useState<[number, number, number]>([0, 2, 0]);
+  const [footSpawn] = useState<[number, number, number]>(() => [
+    spawn.position[0] + hullHalfWidthM + 1.1,
+    spawn.position[1] + 1.2,
+    spawn.position[2],
+  ]);
   const nearDoorRef = useRef(false);
+  const boardingPendingRef = useRef(false);
+  const doorDetentMapRef = useRef(new Map<string, DoorDetentState>());
+  const pendingSlamSetRef = useRef(new Set<string>());
   const autoCloseTimerRef = useRef<number | null>(null);
   const footKeysRef = useRef({ run: false, jump: false });
   const doorsApplied = useRef(false);
@@ -363,18 +447,44 @@ function TestPadSim({
     ]);
   }, [fireSlugNonce]);
 
+  const completeSeatBoarding = (j: KhrVehicleJointsHandle | null) => {
+    const ec = ecctrlRef.current;
+    if (ec) {
+      ec.resetMovement();
+      if (ec.body) {
+        ec.body.setLinvel({ x: 0, y: 0, z: 0 }, false);
+        ec.body.setAngvel({ x: 0, y: 0, z: 0 }, false);
+        ec.body.setEnabled(false);
+      }
+    }
+    boardingPendingRef.current = false;
+    nearDoorRef.current = false;
+    footPromptVisibleSignal.value = false;
+    setControlMode('drive');
+
+    if (j) {
+      if (autoCloseTimerRef.current !== null) window.clearTimeout(autoCloseTimerRef.current);
+      autoCloseTimerRef.current = window.setTimeout(() => {
+        autoCloseTimerRef.current = null;
+        if (joints.current && !doorsApplied.current) {
+          setRolePrefixOpen(joints.current, 'door_fl', false, doorDetentMapRef.current, pendingSlamSetRef.current);
+        }
+      }, 480);
+    }
+  };
+
   const syncActuation = () => {
     const j = joints.current;
     if (!j) return;
     if (doorsApplied.current !== doorsOpen) {
       doorsApplied.current = doorsOpen;
       for (const role of ['door_fl', 'door_fr', 'door_rl', 'door_rr', 'hood', 'trunk', 'tailgate', 'moonroof']) {
-        setRolePrefixOpen(j, role, doorsOpen);
+        setRolePrefixOpen(j, role, doorsOpen, doorDetentMapRef.current, pendingSlamSetRef.current);
       }
     }
     if (windowsApplied.current !== windowsOpen) {
       windowsApplied.current = windowsOpen;
-      setRolePrefixOpen(j, 'glass', windowsOpen);
+      setRolePrefixOpen(j, 'glass', windowsOpen, doorDetentMapRef.current, pendingSlamSetRef.current);
     }
   };
 
@@ -409,17 +519,26 @@ function TestPadSim({
           window.clearTimeout(autoCloseTimerRef.current);
           autoCloseTimerRef.current = null;
         }
-        if (j) setRolePrefixOpen(j, 'door_fl', true);
+        boardingPendingRef.current = false;
+        if (j) setRolePrefixOpen(j, 'door_fl', true, doorDetentMapRef.current, pendingSlamSetRef.current);
         getDriverDoorWorldPos(bundle.scene, v, hullHalfWidthM, doorHandleWorld);
         footOutwardDir.subVectors(doorHandleWorld, v.currPos).setY(0);
         if (footOutwardDir.lengthSq() > 1e-4) footOutwardDir.normalize();
         else footOutwardDir.copy(v.bodyXAxis).setY(0).normalize();
-        doorHandleWorld.addScaledVector(footOutwardDir, 0.6);
+        doorHandleWorld.addScaledVector(footOutwardDir, 0.65);
         const spawnY = Math.max(
           doorHandleWorld.y,
           v.currPos.y - hullHalfHeightM + FOOT_CAPSULE_HALF_HEIGHT + FOOT_FLOAT_HEIGHT + 0.25,
         );
-        setFootSpawn([doorHandleWorld.x, spawnY, doorHandleWorld.z]);
+        const ec = ecctrlRef.current;
+        if (ec?.body) {
+          ec.resetMovement();
+          ec.body.setEnabled(true);
+          ec.body.setTranslation({ x: doorHandleWorld.x, y: spawnY, z: doorHandleWorld.z }, true);
+          const lv = v.body ? v.body.linvel() : { x: 0, y: 0, z: 0 };
+          ec.body.setLinvel({ x: lv.x, y: lv.y, z: lv.z }, true);
+          ec.body.setAngvel({ x: 0, y: 0, z: 0 }, true);
+        }
         footPromptVisibleSignal.value = false;
         setControlMode('foot');
         return;
@@ -431,21 +550,22 @@ function TestPadSim({
       const canEnter = nearDoorRef.current || ec.currPos.distanceTo(doorHandleWorld) <= DOOR_ENTER_MAX_DIST;
       if (!canEnter) return;
 
-      ec.resetMovement();
-      nearDoorRef.current = false;
-      footPromptVisibleSignal.value = false;
-      setControlMode('drive');
-
-      if (j) {
-        setRolePrefixOpen(j, 'door_fl', true);
-        if (autoCloseTimerRef.current !== null) window.clearTimeout(autoCloseTimerRef.current);
-        autoCloseTimerRef.current = window.setTimeout(() => {
-          autoCloseTimerRef.current = null;
-          if (joints.current && !doorsApplied.current) {
-            setRolePrefixOpen(joints.current, 'door_fl', false);
-          }
-        }, 650);
+      const driverDoor = findDriverDoorRuntime(j);
+      if (driverDoor && driverDoor.limits) {
+        const closed = closedTargetForLimits(driverDoor.limits);
+        const maxOpenSpan = Math.abs(openTargetForLimits(driverDoor.limits) - closed);
+        const reqClearAngle = Math.min(DOOR_ENTRY_CLEAR_ANGLE_RAD, maxOpenSpan * 0.72);
+        const curOpenSpan = Math.abs(driverDoor.getCoordinate() - closed);
+        if (curOpenSpan < reqClearAngle) {
+          // Physical clearance gate: unlatch and swing `door_fl` open past 0.75 rad before seating pilot
+          driveDoorToDetent(driverDoor, DOOR_DETENT_STATE.OPEN_DETENT, doorDetentMapRef.current, pendingSlamSetRef.current);
+          boardingPendingRef.current = true;
+          footPromptTextSignal.value = 'Opening Door...';
+          return;
+        }
       }
+
+      completeSeatBoarding(j);
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
@@ -502,12 +622,68 @@ function TestPadSim({
     const buttons = useButtonStore.getState().buttons as Partial<Record<TestPadButton, boolean>>;
     const ec = ecctrlRef.current;
 
+    // Poll pending door-slam striker arrivals: engage rigid `[closed, closed]` latch + fire chassis roll impulse on contact!
+    if (pendingSlamSetRef.current.size > 0) {
+      for (const slamName of Array.from(pendingSlamSetRef.current)) {
+        const rt = j.getJointRuntime(slamName);
+        if (!rt || rt.detached || !rt.limits) {
+          pendingSlamSetRef.current.delete(slamName);
+          continue;
+        }
+        const closed = closedTargetForLimits(rt.limits);
+        if (Math.abs(rt.getCoordinate() - closed) <= DOOR_LATCH_CLOSE_TOL_RAD) {
+          pendingSlamSetRef.current.delete(slamName);
+          rt.unlatched = false;
+          rt.positionTarget = closed;
+          applyClosedLatch(rt);
+          const sideSign: 1 | -1 = rt.role === 'door_fr' || rt.role === 'door_rr' ? -1 : 1;
+          computeDoorSlamTorqueImpulse(
+            sideSign,
+            bundle.totalDynamicMass || 1400,
+            [v.bodyZAxis.x, v.bodyZAxis.y, v.bodyZAxis.z],
+            slamTorqueScratch,
+          );
+          v.body.applyTorqueImpulse(
+            { x: slamTorqueScratch[0], y: slamTorqueScratch[1], z: slamTorqueScratch[2] },
+            true,
+          );
+        }
+      }
+    }
+
     if (controlMode === 'foot') {
       v.resetMovement();
+      if (ec?.body && !ec.body.isEnabled()) {
+        ec.body.setEnabled(true);
+      }
       getDriverDoorWorldPos(bundle.scene, v, hullHalfWidthM, doorHandleWorld);
       const near = ec ? ec.currPos.distanceTo(doorHandleWorld) <= DOOR_ENTER_MAX_DIST : false;
       nearDoorRef.current = near;
       footPromptVisibleSignal.value = near;
+      const driverDoor = findDriverDoorRuntime(j);
+      const reqClearAngle =
+        driverDoor && driverDoor.limits
+          ? Math.min(
+              DOOR_ENTRY_CLEAR_ANGLE_RAD,
+              Math.abs(openTargetForLimits(driverDoor.limits) - closedTargetForLimits(driverDoor.limits)) * 0.72,
+            )
+          : 0;
+      const curOpenSpan =
+        driverDoor && driverDoor.limits
+          ? Math.abs(driverDoor.getCoordinate() - closedTargetForLimits(driverDoor.limits))
+          : Infinity;
+
+      if (boardingPendingRef.current) {
+        if (!near) {
+          boardingPendingRef.current = false;
+        } else if (curOpenSpan >= reqClearAngle) {
+          completeSeatBoarding(j);
+          return;
+        }
+      }
+      if (!boardingPendingRef.current) {
+        footPromptTextSignal.value = curOpenSpan >= reqClearAngle ? '[E] Climb Into Driver Seat' : '[E] Open Door & Enter';
+      }
       if (ec) {
         ec.setMovement({
           forward: keyState.forward,
@@ -524,6 +700,12 @@ function TestPadSim({
         footCamTarget.copy(v.currPos);
       }
     } else {
+      if (ec?.body && ec.body.isEnabled()) {
+        ec.resetMovement();
+        ec.body.setLinvel({ x: 0, y: 0, z: 0 }, false);
+        ec.body.setAngvel({ x: 0, y: 0, z: 0 }, false);
+        ec.body.setEnabled(false);
+      }
       nearDoorRef.current = false;
       footPromptVisibleSignal.value = false;
       v.setMovement(
@@ -588,7 +770,9 @@ function TestPadSim({
         <group
           onClick={(e) => {
             e.stopPropagation();
-            if (joints.current) toggleHitObjectJoint(joints.current, e.object);
+            if (joints.current) {
+              toggleHitObjectJoint(joints.current, e.object, doorDetentMapRef.current, pendingSlamSetRef.current);
+            }
           }}
           onPointerOver={(e) => { hoveredPartRef.current = e.object.name || null; }}
           onPointerOut={() => { hoveredPartRef.current = null; }}
@@ -614,29 +798,30 @@ function TestPadSim({
         </group>
       </Bvh>
       <FootPromptUikit scene={bundle.scene} vehicleRef={vehicle} halfWidth={hullHalfWidthM} />
-      {controlMode === 'foot' && (
-        <Ecctrl
-          ref={ecctrlRef}
-          position={footSpawn}
-          capsuleHalfHeight={FOOT_CAPSULE_HALF_HEIGHT}
-          capsuleRadius={FOOT_CAPSULE_RADIUS}
-          floatHeight={FOOT_FLOAT_HEIGHT}
-          density={150}
-          springK={5000}
-          dampingC={650}
-          autoBalanceSpringK={40}
-          autoBalanceDampingC={2.5}
-          autoBalanceSpringOnY={6}
-          autoBalanceDampingOnY={0.6}
-          maxWalkVel={3.2}
-          maxRunVel={6.8}
-          jumpVel={5.5}
-          enableToggleRun={false}
-          userData={footUserData}
-        >
+      <Ecctrl
+        ref={ecctrlRef}
+        enable={controlMode === 'foot'}
+        position={footSpawn}
+        capsuleHalfHeight={FOOT_CAPSULE_HALF_HEIGHT}
+        capsuleRadius={FOOT_CAPSULE_RADIUS}
+        floatHeight={FOOT_FLOAT_HEIGHT}
+        density={150}
+        springK={5000}
+        dampingC={650}
+        autoBalanceSpringK={40}
+        autoBalanceDampingC={2.5}
+        autoBalanceSpringOnY={6}
+        autoBalanceDampingOnY={0.6}
+        maxWalkVel={3.2}
+        maxRunVel={6.8}
+        jumpVel={5.5}
+        enableToggleRun={false}
+        userData={footUserData}
+      >
+        <group visible={controlMode === 'foot'}>
           <PilotBody ecctrlRef={ecctrlRef} />
-        </Ecctrl>
-      )}
+        </group>
+      </Ecctrl>
       {firedSlugs.map((s) => (
         <RigidBody key={s.id} type="dynamic" colliders={false} ccd position={s.pos} linearVelocity={s.vel} userData={slugUserData}>
           <BallCollider args={[0.22]} mass={95} restitution={0.45} friction={0.4} />

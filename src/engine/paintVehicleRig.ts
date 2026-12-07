@@ -17,6 +17,7 @@ import {
   measureMeshMassProperties,
   type PartMassItem,
 } from './massInertia';
+import { MeshBVH } from 'three-mesh-bvh';
 import {
   autoDetectWheelIslands,
   pushPaintUndo,
@@ -24,6 +25,14 @@ import {
   syncPaintColors,
   type PaintableMeshSession,
 } from './paintSegmenter';
+import {
+  DOOR_JAMB_DEPTH_M,
+  buildDoorCutJambGeometries,
+  hasInteriorGeometryBehindAperture,
+  solveLowerPillarDoorHinge,
+  type CutBoundarySegment,
+  type SideDoorRole,
+} from './doorCutter';
 
 const r3 = (n: number) => Math.round(n * 1000) / 1000;
 
@@ -214,6 +223,91 @@ function buildPartMaterial(session: PaintableMeshSession, geo: THREE.BufferGeome
   return uniqueMats;
 }
 
+const SIDE_DOOR_ROLES = new Set<VehicleSemanticRole>(['door_fl', 'door_fr', 'door_rl', 'door_rr']);
+
+function isSideDoorRole(role: VehicleSemanticRole): role is SideDoorRole {
+  return SIDE_DOOR_ROLES.has(role);
+}
+
+/**
+ * Extracts exact cut boundary segments `\Gamma` shared between `doorTris` and `chassisTris`
+ * (strictly internal cut seams at `0.5 mm` tolerance — never pre-existing open mesh boundaries).
+ */
+function extractSharedCutBoundarySegments(
+  posArr: Float32Array,
+  nrmArr: Float32Array,
+  doorTris: readonly number[],
+  otherTris: readonly number[],
+): CutBoundarySegment[] {
+  const quant = (v: number) => Math.round(v * 2000);
+  const vKey = (x: number, y: number, z: number) => `${quant(x)},${quant(y)},${quant(z)}`;
+  const otherEdgeSet = new Set<string>();
+
+  for (const t of otherTris) {
+    const b = t * 9;
+    const k0 = vKey(posArr[b]!, posArr[b + 1]!, posArr[b + 2]!);
+    const k1 = vKey(posArr[b + 3]!, posArr[b + 4]!, posArr[b + 5]!);
+    const k2 = vKey(posArr[b + 6]!, posArr[b + 7]!, posArr[b + 8]!);
+    for (const [ka, kb] of [[k0, k1], [k1, k2], [k2, k0]] as const) {
+      otherEdgeSet.add(ka < kb ? `${ka}|${kb}` : `${kb}|${ka}`);
+    }
+  }
+
+  const out: CutBoundarySegment[] = [];
+  for (let di = 0; di < doorTris.length; di++) {
+    const t = doorTris[di]!;
+    const b = t * 9;
+    const n3 = t * 3;
+    const fn: [number, number, number] = [nrmArr[n3] ?? 1, nrmArr[n3 + 1] ?? 0, nrmArr[n3 + 2] ?? 0];
+    const pts: [number, number, number][] = [
+      [posArr[b]!, posArr[b + 1]!, posArr[b + 2]!],
+      [posArr[b + 3]!, posArr[b + 4]!, posArr[b + 5]!],
+      [posArr[b + 6]!, posArr[b + 7]!, posArr[b + 8]!],
+    ];
+    const keys = [vKey(...pts[0]!), vKey(...pts[1]!), vKey(...pts[2]!)];
+    for (let e = 0; e < 3; e++) {
+      const ka = keys[e]!;
+      const kb = keys[(e + 1) % 3]!;
+      if (ka === kb) continue;
+      const eKey = ka < kb ? `${ka}|${kb}` : `${kb}|${ka}`;
+      if (!otherEdgeSet.has(eKey)) continue;
+      const pa = pts[e]!;
+      const pb = pts[(e + 1) % 3]!;
+      out.push({
+        ax: pa[0], ay: pa[1], az: pa[2],
+        bx: pb[0], by: pb[1], bz: pb[2],
+        polyEdgeIdx: e,
+        normal: fn,
+      });
+    }
+  }
+  return out;
+}
+
+function mergeNonIndexedGeometries(a: THREE.BufferGeometry, b: THREE.BufferGeometry): THREE.BufferGeometry {
+  const pa = a.attributes.position.array as Float32Array;
+  const pb = b.attributes.position.array as Float32Array;
+  const na = a.attributes.normal.array as Float32Array;
+  const nb = b.attributes.normal.array as Float32Array;
+  const pos = new Float32Array(pa.length + pb.length);
+  pos.set(pa, 0);
+  pos.set(pb, pa.length);
+  const nrm = new Float32Array(na.length + nb.length);
+  nrm.set(na, 0);
+  nrm.set(nb, na.length);
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  out.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+  const uva = a.attributes.uv?.array as Float32Array | undefined;
+  if (uva) {
+    const uv = new Float32Array(((pa.length + pb.length) / 3) * 2);
+    uv.set(uva, 0);
+    out.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  }
+  out.computeBoundingBox();
+  return out;
+}
+
 /** Single-pass compiler turning a `PaintableMeshSession` directly into a drivable `BuiltVehicleRig`. */
 export function compilePaintSessionToVehicleRig(session: PaintableMeshSession): BuiltVehicleRig {
   const root = new THREE.Group();
@@ -271,6 +365,35 @@ export function compilePaintSessionToVehicleRig(session: PaintableMeshSession): 
   const chassisBox = new THREE.Box3(), fullBox = new THREE.Box3(), c = new THREE.Vector3(), sz = new THREE.Vector3();
   let maxWheelR = 0;
 
+  // Pre-build a BVH of non-door static chassis triangles for gooseneck fender-swing clearance + interior detection,
+  // plus collect all non-wheel body triangles (including sibling doors) so 4-door B-pillar seams retain 64 mm jambs & latches.
+  const chassisStaticTris: number[] = [];
+  const allNonWheelBodyTris: number[] = [];
+  for (const [, entry] of triGroups) {
+    if (entry.part.role !== 'wheel') {
+      for (const t of entry.tris) allNonWheelBodyTris.push(t);
+      if (!isSideDoorRole(entry.part.role)) {
+        for (const t of entry.tris) chassisStaticTris.push(t);
+      }
+    }
+  }
+  let chassisStaticBvh: MeshBVH | null = null;
+  let chassisStaticGeo: THREE.BufferGeometry | null = null;
+  if (chassisStaticTris.length > 0) {
+    const cPos = new Float32Array(chassisStaticTris.length * 9);
+    for (let i = 0; i < chassisStaticTris.length; i++) {
+      const s9 = chassisStaticTris[i]! * 9;
+      cPos.set(posArr.subarray(s9, s9 + 9), i * 9);
+    }
+    chassisStaticGeo = new THREE.BufferGeometry();
+    chassisStaticGeo.setAttribute('position', new THREE.BufferAttribute(cPos, 3));
+    chassisStaticBvh = new MeshBVH(chassisStaticGeo, { indirect: true });
+  }
+  const hasExplicitInterior = Array.from(triGroups.values()).some(
+    (g) => g.part.role === 'seat' || g.part.role === 'steering_wheel',
+  );
+  const chassisJambGeos: THREE.BufferGeometry[] = [];
+
   for (const [, entry] of triGroups) {
     const { part, tris } = entry;
     if (tris.length === 0) continue;
@@ -291,17 +414,63 @@ export function compilePaintSessionToVehicleRig(session: PaintableMeshSession): 
       if (uv && uvArr) uv.set(uvArr.subarray(t * 6, t * 6 + 6), i * 6);
     }
 
-    const geo = new THREE.BufferGeometry();
+    let geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     geo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
     if (uv) geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
     geo.computeBoundingBox();
 
+    let meshMat = buildPartMaterial(session, geo, tris, part, nodeName);
+    let solvedDoorHinge: ReturnType<typeof solveLowerPillarDoorHinge> | null = null;
+    let doorLatchPos: [number, number, number] | null = null;
+    if (isSideDoorRole(part.role)) {
+      const sideSign: 1 | -1 = part.role === 'door_fr' || part.role === 'door_rr' ? -1 : 1;
+      solvedDoorHinge = solveLowerPillarDoorHinge(geo, part.role, chassisStaticBvh, 1.05);
+      const ownTriSet = new Set<number>(tris);
+      const otherBodyTris = allNonWheelBodyTris.filter((t) => !ownTriSet.has(t));
+      const cutSegs = extractSharedCutBoundarySegments(posArr, session.triNormals, tris, otherBodyTris);
+      const hasInterior =
+        hasExplicitInterior || hasInteriorGeometryBehindAperture(chassisStaticBvh, cutSegs, sideSign);
+      const jambs = buildDoorCutJambGeometries(cutSegs, sideSign, DOOR_JAMB_DEPTH_M, !hasInterior);
+      if (jambs) {
+        const skinVertCount = geo.attributes.position.count;
+        const jambVertCount = jambs.doorJambGeometry.attributes.position.count;
+        const skinGroups = geo.groups.map((g) => ({ ...g }));
+        const combined = mergeNonIndexedGeometries(geo, jambs.doorJambGeometry);
+        geo.dispose();
+        jambs.doorJambGeometry.dispose();
+        if (jambVertCount > 0) {
+          const doorJambMat = new THREE.MeshStandardMaterial({
+            name: `${nodeName}_Jamb_Mat`,
+            color: 0x14161d,
+            roughness: 0.78,
+            metalness: 0.12,
+            flatShading: true,
+            side: THREE.FrontSide,
+          });
+          if (Array.isArray(meshMat)) {
+            for (const g of skinGroups) combined.addGroup(g.start, g.count, g.materialIndex);
+            const jambMatIdx = meshMat.length;
+            meshMat.push(doorJambMat);
+            combined.addGroup(skinVertCount, jambVertCount, jambMatIdx);
+          } else {
+            combined.addGroup(0, skinVertCount, 0);
+            combined.addGroup(skinVertCount, jambVertCount, 1);
+            meshMat = [meshMat, doorJambMat];
+          }
+        } else if (Array.isArray(meshMat)) {
+          for (const g of skinGroups) combined.addGroup(g.start, g.count, g.materialIndex);
+        }
+        geo = combined;
+        chassisJambGeos.push(jambs.chassisJambGeometry);
+        doorLatchPos = jambs.latchSocketPos;
+      }
+    }
+
     const box = geo.boundingBox!;
     box.getCenter(c);
     box.getSize(sz);
     const sx = Math.max(0.08, sz.x), sy = Math.max(0.08, sz.y), szz = Math.max(0.08, sz.z);
-    const meshMat = buildPartMaterial(session, geo, tris, part, nodeName);
     const mesh = new THREE.Mesh(geo, meshMat);
     mesh.name = nodeName;
     mesh.castShadow = true;
@@ -328,14 +497,56 @@ export function compilePaintSessionToVehicleRig(session: PaintableMeshSession): 
 
     fullBox.union(box);
     const worldCenter: [number, number, number] = [c.x, c.y, c.z];
-    const jCfg = resolvePartJointCfg(part.role, box, c);
+    const jCfg: RoleJointCfg | null = solvedDoorHinge
+      ? {
+          piv: solvedDoorHinge.pivot,
+          kind: 'revolute',
+          axis: solvedDoorHinge.axis,
+          limits: solvedDoorHinge.limits,
+          massKg: 22,
+          breakImpulse: 2400,
+        }
+      : resolvePartJointCfg(part.role, box, c);
 
     if (jCfg) {
       geo.translate(-jCfg.piv[0], -jCfg.piv[1], -jCfg.piv[2]);
       mesh.position.set(...jCfg.piv);
+      if (doorLatchPos) {
+        const suffix = part.role === 'door_fl' ? 'DoorFL' : part.role === 'door_fr' ? 'DoorFR' : part.role === 'door_rl' ? 'DoorRL' : 'DoorRR';
+        const latchName = `Socket_Latch_${suffix}`;
+        if (!usedNames.has(latchName)) {
+          usedNames.add(latchName);
+          const latchSock = new THREE.Object3D();
+          latchSock.name = latchName;
+          latchSock.position.set(
+            r3(doorLatchPos[0] - jCfg.piv[0]),
+            r3(doorLatchPos[1] - jCfg.piv[1]),
+            r3(doorLatchPos[2] - jCfg.piv[2]),
+          );
+          mesh.add(latchSock);
+          ikDots.push({ name: latchName, position: [r3(doorLatchPos[0]), r3(doorLatchPos[1]), r3(doorLatchPos[2])], color: 0xfacc15 });
+        }
+        const sideSign: 1 | -1 = part.role === 'door_fr' || part.role === 'door_rr' ? -1 : 1;
+        const handleTag = part.role === 'door_fl' ? 'FL' : part.role === 'door_fr' ? 'FR' : part.role === 'door_rl' ? 'RL' : 'RR';
+        const handleName = `IK_DoorHandle_${handleTag}`;
+        if (!placedIkNames.has(handleName)) {
+          placedIkNames.add(handleName);
+          usedNames.add(handleName);
+          const handleOutX = doorLatchPos[0] + sideSign * (DOOR_JAMB_DEPTH_M * 0.5 + 0.025);
+          const handleSock = new THREE.Object3D();
+          handleSock.name = handleName;
+          handleSock.position.set(
+            r3(handleOutX - jCfg.piv[0]),
+            r3(doorLatchPos[1] - jCfg.piv[1]),
+            r3(doorLatchPos[2] - jCfg.piv[2]),
+          );
+          mesh.add(handleSock);
+          ikDots.push({ name: handleName, position: [r3(handleOutX), r3(doorLatchPos[1]), r3(doorLatchPos[2])], color: 0x22d3ee });
+        }
+      }
       joints.push({
         nodeName, connectedNodeName: 'Chassis', role: part.role, kind: jCfg.kind, axis: jCfg.axis,
-        limits: jCfg.limits, stiffness: jCfg.kind === 'fixed' ? 0 : 60, damping: jCfg.kind === 'fixed' ? 0 : 14,
+        limits: jCfg.limits, stiffness: jCfg.kind === 'fixed' ? 0 : 65, damping: jCfg.kind === 'fixed' ? 0 : 12,
         massKg: jCfg.massKg, breakawayImpulseNs: jCfg.breakImpulse, colliderSize: [r3(sx), r3(sy), r3(szz)],
       });
       jointNodeSet.add(nodeName);
@@ -381,6 +592,58 @@ export function compilePaintSessionToVehicleRig(session: PaintableMeshSession): 
         ikDots.push({ name: ikName, position: [px, r3(worldCenter[1]), r3(worldCenter[2])], color: 0x38bdf8 });
       }
     }
+  }
+
+  if (chassisStaticGeo) chassisStaticGeo.dispose();
+
+  if (chassisJambGeos.length > 0) {
+    let mergedJamb = chassisJambGeos[0]!;
+    for (let i = 1; i < chassisJambGeos.length; i++) {
+      const next = mergeNonIndexedGeometries(mergedJamb, chassisJambGeos[i]!);
+      mergedJamb.dispose();
+      chassisJambGeos[i]!.dispose();
+      mergedJamb = next;
+    }
+    const jambMat = new THREE.MeshStandardMaterial({
+      name: 'Chassis_DoorJamb_Mat',
+      color: 0x14161d,
+      roughness: 0.78,
+      metalness: 0.12,
+      flatShading: true,
+      side: THREE.DoubleSide,
+    });
+    const jambMesh = new THREE.Mesh(mergedJamb, jambMat);
+    jambMesh.name = 'chassis_door_jambs';
+    jambMesh.castShadow = false;
+    jambMesh.receiveShadow = true;
+    chassisGroup.add(jambMesh);
+    partsByName.set(jambMesh.name, jambMesh);
+  }
+
+  // Synthesize default driver seat & steering-wheel IK sockets when an exterior-only .glb has no explicit seat part
+  const driverRefBox = chassisBox.isEmpty() ? fullBox : chassisBox;
+  if (!driverRefBox.isEmpty() && !placedIkNames.has('IK_Hips_Driver')) {
+    const rMinY = driverRefBox.min.y, rMaxY = driverRefBox.max.y;
+    const rMinZ = driverRefBox.min.z, rMaxZ = driverRefBox.max.z;
+    const rMaxX = driverRefBox.max.x;
+    const hipX = r3(Math.max(0.24, rMaxX * 0.42));
+    const hipY = r3(rMinY + (rMaxY - rMinY) * 0.38);
+    const hipZ = r3(rMinZ + (rMaxZ - rMinZ) * 0.52);
+    const addIk = (name: string, px: number, py: number, pz: number, color: number) => {
+      if (placedIkNames.has(name) || usedNames.has(name)) return;
+      placedIkNames.add(name);
+      usedNames.add(name);
+      const anchor = new THREE.Object3D();
+      anchor.name = name;
+      anchor.position.set(px, py, pz);
+      chassisGroup.add(anchor);
+      ikDots.push({ name, position: [px, py, pz], color });
+    };
+    addIk('IK_Hips_Driver', hipX, hipY, hipZ, 0xe879f9);
+    addIk('IK_Hand_Steer_L', r3(hipX + 0.15), r3(hipY + 0.28), r3(hipZ + 0.36), 0x38bdf8);
+    addIk('IK_Hand_Steer_R', r3(hipX - 0.15), r3(hipY + 0.28), r3(hipZ + 0.36), 0x38bdf8);
+    addIk('IK_Foot_L', r3(hipX + 0.11), r3(Math.max(rMinY + 0.08, hipY - 0.28)), r3(hipZ + 0.56), 0x34d399);
+    addIk('IK_Foot_R', r3(hipX - 0.11), r3(Math.max(rMinY + 0.08, hipY - 0.28)), r3(hipZ + 0.56), 0x34d399);
   }
 
   // Align wheel tire crown to Y = 0 (ShapeCastWheel origin) and CoM.y = 0

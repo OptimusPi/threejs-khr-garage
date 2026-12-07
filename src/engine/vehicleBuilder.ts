@@ -172,7 +172,7 @@ export function buildStationGrid(spec: ArchetypeSpec, loadout: VehicleLoadout): 
     : THREE.MathUtils.clamp(
         ghH / Math.tan(blRad),
         STATION_GAUGE.backlightRunMinU * U,
-        cabLen * STATION_GAUGE.glassRunMaxCabFraction,
+        cabLen * 0.42,
       );
   const zRoofFront = zCowl - wsRun;
   const zRoofRear = Math.min(zRoofFront - STATION_GAUGE.roofMinLengthU * U, zCabBack + blRun);
@@ -194,7 +194,14 @@ export function buildStationGrid(spec: ArchetypeSpec, loadout: VehicleLoadout): 
   const thRad = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(spec.tumblehomeDeg, STATION_GAUGE.tumblehomeDegRange[0], STATION_GAUGE.tumblehomeDegRange[1]));
   const xRoofOut = Math.max(STATION_GAUGE.roofMinHalfWidthU * U, xOut - ghH * Math.tan(thRad));
   const xRoofIn = Math.max(STATION_GAUGE.roofInnerMinHalfWidthU * U, xRoofOut - STATION_GAUGE.roofGutterInsetU * U);
-  const xWellIn = Math.max(STATION_GAUGE.wellInnerMinHalfWidthU * U, Math.min(xSeam - STATION_GAUGE.wellSeamGapU * U, halfW - wheelW - STATION_GAUGE.wellTireClearanceU * U));
+  const tireInboardLimit = Math.max(0.14, halfW - wheelW * 0.92 - 0.012);
+  const xWellIn = Math.min(
+    tireInboardLimit,
+    Math.max(
+      STATION_GAUGE.wellInnerMinHalfWidthU * U,
+      Math.min(xSeam - STATION_GAUGE.wellSeamGapU * U, halfW - wheelW - STATION_GAUGE.wellTireClearanceU * U),
+    ),
+  );
 
   const rearSpanZ = Math.max(0.16, zCabBack - zRear);
   const trunkSlopeRad = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(spec.trunkSlopeDeg, STATION_GAUGE.trunkSlopeDegRange[0], STATION_GAUGE.trunkSlopeDegRange[1]));

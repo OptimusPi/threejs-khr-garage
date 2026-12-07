@@ -39,7 +39,7 @@ export function createHullSurface(
   shapeOverride?: Partial<HullShapeSpec>,
 ): HullSurfaceQuery {
   const { spec, frame, planes, arches } = hull;
-  const shape = resolveHullShape(shapeOverride);
+  const shape = shapeOverride ? resolveHullShape({ ...hull.shape, ...shapeOverride }) : hull.shape;
   const halfW = spec.widthM * 0.5;
   const t = spec.panelThicknessM;
   const minSkinBandM = 2 * t;

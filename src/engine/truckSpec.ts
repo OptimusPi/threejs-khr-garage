@@ -117,12 +117,119 @@ export const DEFAULT_TRUCK_SPEC: TruckSpec = {
   engineHp: 292,
 };
 
-export function computeTruckSlicePlanes(spec: TruckSpec): TruckSlicePlanes {
+export interface SlicePlaneShapeContext {
+  roofCrownM?: number;
+  shoulderRadiusM?: number;
+  wheelRadius?: number;
+  ySill?: number;
+  beltY?: number;
+  roofY?: number;
+  xRoofOut?: number;
+  xRoofWallAtEdge?: number;
+}
+
+export interface CabHeaderMetrics {
+  wheelRadius: number;
+  contactY: number;
+  floorY: number;
+  ySill: number;
+  beltY: number;
+  roofY: number;
+  roofCrown: number;
+  yEdgeRoof: number;
+  rSRoof: number;
+  yWallTopRoof: number;
+  cabHeaderHeightM: number;
+}
+
+/** Closed-form vertical datum and roof shoulder header height matching `resolveFrame` and `buildIndexedHull`. */
+export function computeCabHeaderMetrics(
+  spec: TruckSpec,
+  ctx: SlicePlaneShapeContext = {},
+): CabHeaderMetrics {
+  const t = spec.panelThicknessM;
+  const wheelRadius = ctx.wheelRadius ?? 0.36;
+  const contactY = -2 * wheelRadius;
+  const floorY = contactY + spec.chassisBottomY;
+  const ySill = ctx.ySill ?? floorY + 3 * t;
+  const archCrownY = 0.02;
+  const beltY = ctx.beltY ?? Math.max(contactY + spec.beltlineY, archCrownY + 2 * t, ySill + 13 * t);
+  const roofY = ctx.roofY ?? Math.max(contactY + spec.roofY, beltY + 13 * t);
+  const roofCrown = Math.min(
+    Math.max(0, Math.min(0.08, ctx.roofCrownM ?? 0.024)),
+    0.25 * Math.max(0.05, roofY - ySill),
+  );
+  const yEdgeRoof = roofY - roofCrown;
+  const halfW = spec.widthM * 0.5;
+  const greenhouseH = Math.max(0.05, roofY - beltY);
+  let xRoofWallAtEdge = ctx.xRoofWallAtEdge;
+  if (xRoofWallAtEdge === undefined) {
+    const xRoofOut =
+      ctx.xRoofOut ??
+      Math.max(0.28, halfW - greenhouseH * Math.tan((spec.tumblehomeDeg * Math.PI) / 180));
+    const halfLen = Math.max(0.5, (spec.hoodLenM + spec.cabLenM + spec.bedLenM) * 0.5);
+    const zCowl = halfLen - spec.hoodLenM;
+    const zCabBack = zCowl - spec.cabLenM;
+    const backlightRun =
+      spec.backlightDeg >= 89.999
+        ? 0
+        : Math.min(
+            spec.cabLenM * 0.42,
+            Math.max(
+              0.06,
+              greenhouseH / Math.tan((Math.min(90, Math.max(20, spec.backlightDeg)) * Math.PI) / 180),
+            ),
+          );
+    const zRoofRearApprox = zCabBack + backlightRun;
+    const uPlan = Math.min(1, Math.max(-1, zRoofRearApprox / halfLen));
+    const barrel = 0.014 * Math.cos(Math.PI * 0.5 * uPlan);
+    const tt = Math.min(1, Math.max(0, (yEdgeRoof - beltY) / greenhouseH));
+    xRoofWallAtEdge = halfW + barrel + (xRoofOut - halfW) * tt;
+  }
+  const rSRoof = Math.min(
+    Math.max(0.01, Math.min(0.15, ctx.shoulderRadiusM ?? 0.058)),
+    0.5 * Math.max(0.02, yEdgeRoof - ySill),
+    0.5 * Math.max(0.04, xRoofWallAtEdge),
+  );
+  const yWallTopRoof = yEdgeRoof - rSRoof;
+  const cabHeaderHeightM = Math.round((roofY - yWallTopRoof) * 1000) / 1000;
+  return {
+    wheelRadius,
+    contactY,
+    floorY,
+    ySill,
+    beltY,
+    roofY,
+    roofCrown,
+    yEdgeRoof,
+    rSRoof,
+    yWallTopRoof,
+    cabHeaderHeightM,
+  };
+}
+
+export function computeTruckSlicePlanes(
+  spec: TruckSpec,
+  ctx?: SlicePlaneShapeContext,
+): TruckSlicePlanes {
   const halfLen = (spec.hoodLenM + spec.cabLenM + spec.bedLenM) * 0.5;
   const zFront = halfLen;
   const zCowl = zFront - spec.hoodLenM;
   const zCabBack = zCowl - spec.cabLenM;
-  const zDoorRear = zCowl - spec.cabLenM * spec.doorLenFractionOfCab;
+  let zDoorRear = zCowl - spec.cabLenM * spec.doorLenFractionOfCab;
+  if (spec.id === 'pickup-2door' && !spec.rearDoors) {
+    const { beltY, roofY, cabHeaderHeightM } = computeCabHeaderMetrics(spec, ctx);
+    const greenhouseH = roofY - beltY;
+    const backlightRun =
+      spec.backlightDeg >= 89.999
+        ? 0
+        : Math.min(
+            spec.cabLenM * 0.42,
+            Math.max(0.06, greenhouseH / Math.tan((Math.min(90, Math.max(20, spec.backlightDeg)) * Math.PI) / 180)),
+          );
+    const zTarget = zCabBack + backlightRun + cabHeaderHeightM;
+    zDoorRear = Math.round(Math.min(zCowl - 0.36, Math.max(zCabBack + cabHeaderHeightM, zTarget)) * 1000) / 1000;
+  }
   const zRearDoorRear = spec.rearDoors
     ? Math.max(zCabBack + 0.16, zDoorRear - spec.cabLenM * (spec.rearDoorLenFractionOfCab ?? 0.26))
     : undefined;
