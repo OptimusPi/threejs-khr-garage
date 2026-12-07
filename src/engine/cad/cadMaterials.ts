@@ -141,24 +141,20 @@ export function createCadMaterial(
   flatShading = true,
   opts?: CadMaterialOptions,
 ): THREE.MeshPhysicalMaterial {
-  const useGrime = !opts?.noGrime && !opts?.transparent;
-  const bayer = useGrime ? getBayerGrimeTextures() : null;
-  const mat = new THREE.MeshPhysicalMaterial({
+  return new THREE.MeshPhysicalMaterial({
     name,
     color,
-    roughness: opts?.roughness ?? 0.56,
+    roughness: opts?.roughness ?? 0.52,
     metalness: opts?.metalness ?? 0.14,
     transparent: opts?.transparent ?? false,
     opacity: opts?.opacity ?? 1,
     emissive: opts?.emissive ? new THREE.Color(opts.emissive) : new THREE.Color(0x000000),
     emissiveIntensity: opts?.emissive ? 0.65 : 0,
     clearcoat: opts?.clearcoat ?? 0,
-    clearcoatRoughness: opts?.clearcoatRoughness ?? 0.25,
+    clearcoatRoughness: opts?.clearcoatRoughness ?? 0.24,
     flatShading,
     side: opts?.transparent ? THREE.DoubleSide : THREE.FrontSide,
-    ...(bayer ? { roughnessMap: bayer.roughnessMap, map: bayer.grimeMap } : {}),
   });
-  return mat;
 }
 
 export interface VehicleMaterialPalette {

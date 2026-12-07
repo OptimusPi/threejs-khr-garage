@@ -10,15 +10,14 @@ import { useButtonStore, useJoystickStore } from '@pinkaphant/ecctrl/input';
 import type { EcctrlVehicleHandle, VehicleInput } from '@pinkaphant/ecctrl/vehicle';
 import type { EcctrlUserDataType } from '@pinkaphant/ecctrl';
 import {
+  PhysicsWorld,
   closedTargetForLimits,
   cloneKhrBundle,
   disposeKhrBundle,
   isJointOpen,
   openTargetForLimits,
-  type JointRuntime,
   type KhrAssetBundle,
 } from '@khr3/core';
-import { PhysicsWorld } from '@khr3/core/react';
 import { KhrVehicle, type KhrVehicleJointsHandle } from '@khr3/core/vehicle';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 import type { BuiltVehicleRig } from '../engine/vehicleBuilder';
@@ -83,12 +82,6 @@ const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const slugPool = 6, slugSpeed = 65;
 const slugUserData = { ecctrl: { excludeVehicleRay: true } } satisfies EcctrlUserDataType;
 
-function toggleJointRuntime(rt: JointRuntime | null | undefined): void {
-  if (!rt || rt.detached || !rt.limits || !rt.drive || rt.drive.stiffness === undefined) return;
-  const target = isJointOpen(rt) ? closedTargetForLimits(rt.limits) : openTargetForLimits(rt.limits);
-  rt.applyTarget(target);
-}
-
 function setRolePrefixOpen(j: KhrVehicleJointsHandle, rolePrefix: string, open: boolean): void {
   for (const name of j.jointNames) {
     const rt = j.getJointRuntime(name);
@@ -101,7 +94,7 @@ function setRolePrefixOpen(j: KhrVehicleJointsHandle, rolePrefix: string, open: 
 }
 
 function toggleHitObjectJoint(j: KhrVehicleJointsHandle, hit: THREE.Object3D | null): void {
-  toggleJointRuntime(j.resolveHitJoint(hit));
+  j.toggleHitObject(hit);
 }
 
 function TestPadSim({

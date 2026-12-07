@@ -44,17 +44,23 @@ export function createHullSurface(
   const t = spec.panelThicknessM;
   const minSkinBandM = 2 * t;
 
+  const halfL = Math.max(0.5, spec.lengthM * 0.5);
   const xNoseOut = Math.max(0.28, halfW * (1 - clamp(spec.noseTaperRatio, 0, 0.35)));
   const xTailOut = Math.max(0.28, halfW * (1 - clamp(spec.tailTaperRatio, 0, 0.35)));
+  const smoothTaper = (u: number): number => u * (0.35 + 0.65 * u);
+  const planBarrelAt = (z: number): number => 0.014 * Math.cos(Math.PI * 0.5 * clamp(z / halfL, -1, 1));
 
   const xBeltAt = (z: number): number => {
+    const barrel = planBarrelAt(z);
     if (z >= planes.zCowl) {
-      return lerp(halfW, xNoseOut, clamp((z - planes.zCowl) / Math.max(0.05, planes.zFront - planes.zCowl), 0, 1));
+      const u = clamp((z - planes.zCowl) / Math.max(0.05, planes.zFront - planes.zCowl), 0, 1);
+      return lerp(halfW, xNoseOut, smoothTaper(u)) + barrel * (1 - u);
     }
     if (z <= planes.zCabBack) {
-      return lerp(halfW, xTailOut, clamp((planes.zCabBack - z) / Math.max(0.05, planes.zCabBack - planes.zRear), 0, 1));
+      const u = clamp((planes.zCabBack - z) / Math.max(0.05, planes.zCabBack - planes.zRear), 0, 1);
+      return lerp(halfW, xTailOut, smoothTaper(u)) + barrel * (1 - u);
     }
-    return halfW;
+    return halfW + barrel;
   };
 
   const xSeamAt = (z: number): number => planes.xSeam * (xBeltAt(z) / Math.max(0.2, halfW));
@@ -74,7 +80,8 @@ export function createHullSurface(
     if (y <= frame.beltY) {
       const denom = Math.max(0.05, beltAt(z) - frame.ySill);
       const tt = clamp((y - frame.ySill) / denom, 0, 1);
-      return xb - spec.rockerTuckM * (1 - tt);
+      const belly = 0.014 * Math.sin(Math.PI * tt);
+      return xb - spec.rockerTuckM * (1 - tt) * (1 - 0.35 * tt) + belly;
     }
     const denom = Math.max(0.05, frame.roofY - frame.beltY);
     const tt = clamp((y - frame.beltY) / denom, 0, 1);
@@ -113,6 +120,7 @@ export function createHullSurface(
 
   const wallXAt = (z: number, y: number): number => xOutAt(z, y) + creaseAt(z, y) + flareAt(z, y);
 
+  const rearDeckCrown = (spec.bodyKind ?? 'pickup') === 'pickup' ? 0 : shape.hoodCrownM * 0.65;
   const crownAt = (z: number): number => {
     if (z >= planes.zCowl) return shape.hoodCrownM;
     if (z >= frame.zRoofFront) {
@@ -120,9 +128,9 @@ export function createHullSurface(
     }
     if (z >= frame.zRoofRear) return shape.roofCrownM;
     if (z > planes.zCabBack) {
-      return lerp(0, shape.roofCrownM, (z - planes.zCabBack) / Math.max(0.05, frame.zRoofRear - planes.zCabBack));
+      return lerp(rearDeckCrown, shape.roofCrownM, (z - planes.zCabBack) / Math.max(0.05, frame.zRoofRear - planes.zCabBack));
     }
-    return 0;
+    return rearDeckCrown;
   };
 
   const topAt = (z: number): number => {

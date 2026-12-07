@@ -6,11 +6,11 @@ import { CuboidCollider, CylinderCollider, RigidBody, TrimeshCollider, type Rapi
 import type { EcctrlVehicleHandle } from '@pinkaphant/ecctrl/vehicle';
 import {
   KHR_TRIMESH_FLAGS,
+  PhysicsWorld,
   cloneKhrBundle,
   disposeKhrBundle,
   type KhrAssetBundle,
 } from '@khr3/core';
-import { PhysicsWorld } from '@khr3/core/react';
 import { KhrVehicle, type KhrVehicleJointsHandle } from '@khr3/core/vehicle';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 import { extractWorldTrimesh, type BakedTrimeshSlice } from '../worlds/speedway/SpeedwayWorld';

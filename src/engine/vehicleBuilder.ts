@@ -420,6 +420,7 @@ export function buildProceduralVehicle(
   const hullShapeMerged: Partial<HullShapeSpec> | undefined =
     loadout.hullShape || options.shape ? { ...loadout.hullShape, ...options.shape } : undefined;
   const indexedHull: IndexedHull = buildIndexedHull(hullSpec, {
+    lod: loadout.hullLod ?? 1,
     wheelRadius: grid.wheelR,
     wheelWidth: grid.wheelW,
     hubY: grid.hubY,

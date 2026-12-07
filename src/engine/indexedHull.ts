@@ -93,15 +93,15 @@ export const HULL_SHAPE_RANGES: { readonly [K in keyof HullShapeSpec]: readonly 
 };
 
 export const DEFAULT_HULL_SHAPE: HullShapeSpec = {
-  archClearanceM: 0.02,
-  shoulderRadiusM: 0.035,
-  hoodCrownM: 0,
-  roofCrownM: 0,
-  characterLineY: 0.72,
-  characterLineDepthM: 0,
-  characterLineWidthM: 0.04,
-  flareOutM: 0.014,
-  flareRunM: 0.14,
+  archClearanceM: 0.022,
+  shoulderRadiusM: 0.058,
+  hoodCrownM: 0.028,
+  roofCrownM: 0.024,
+  characterLineY: 0.74,
+  characterLineDepthM: 0.011,
+  characterLineWidthM: 0.045,
+  flareOutM: 0.022,
+  flareRunM: 0.18,
 };
 
 export function resolveHullShape(over: Partial<HullShapeSpec> = {}): HullShapeSpec {
@@ -119,10 +119,13 @@ export interface IndexedHullOptions extends MasterHullOptions {
   shape?: Partial<HullShapeSpec>;
 }
 
-/** Fixed Kolmogorov tessellation density (no L1..L4 LOD clutter). */
-export function lodResolution(_lod = 1) {
-  const NW = 1;
-  return { NS: 2, NW, NG: NW + 2, NA1: 1, NA2: 2, maxStepM: 0.55, archSegs: 6 };
+/** Monotonic LOD 1..4 tessellation density (LOD 1 stays < 3k tris while preserving smooth section curvature). */
+export function lodResolution(lod = 1) {
+  const level = Math.max(1, Math.min(4, Math.round(lod)));
+  if (level === 1) return { NS: 3, NW: 1, NG: 3, NA1: 2, NA2: 2, maxStepM: 0.50, archSegs: 6 };
+  if (level === 2) return { NS: 5, NW: 2, NG: 4, NA1: 3, NA2: 3, maxStepM: 0.28, archSegs: 12 };
+  if (level === 3) return { NS: 8, NW: 3, NG: 5, NA1: 4, NA2: 5, maxStepM: 0.16, archSegs: 16 };
+  return { NS: 14, NW: 5, NG: 7, NA1: 6, NA2: 8, maxStepM: 0.09, archSegs: 24 };
 }
 
 /** Face normals within this angle count as one direction when mitering offsets. */
@@ -309,13 +312,23 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
   const halfW = spec.widthM * 0.5;
   const shutHalf = spec.rearDoors && planes.zRearDoorRear !== undefined ? DOOR_SHUT_LINE_M * 0.5 : 0;
 
-  // ---- Profile functions (planar linear ramps + proportional hood/trunk seam taper) ----
+  // ---- Profile functions (C1 plan-view barrel + vertical side belly + proportional hood/trunk seam taper) ----
+  const halfL = Math.max(0.5, spec.lengthM * 0.5);
   const xNoseOut = Math.max(0.28, halfW * (1 - clamp(spec.noseTaperRatio, 0, 0.35)));
   const xTailOut = Math.max(0.28, halfW * (1 - clamp(spec.tailTaperRatio, 0, 0.35)));
+  const smoothTaper = (u: number): number => u * (0.35 + 0.65 * u);
+  const planBarrelAt = (z: number): number => 0.014 * Math.cos(Math.PI * 0.5 * clamp(z / halfL, -1, 1));
   const xBeltAt = (z: number): number => {
-    if (z >= planes.zCowl) return lerp(halfW, xNoseOut, clamp((z - planes.zCowl) / Math.max(0.05, planes.zFront - planes.zCowl), 0, 1));
-    if (z <= planes.zCabBack) return lerp(halfW, xTailOut, clamp((planes.zCabBack - z) / Math.max(0.05, planes.zCabBack - planes.zRear), 0, 1));
-    return halfW;
+    const barrel = planBarrelAt(z);
+    if (z >= planes.zCowl) {
+      const u = clamp((z - planes.zCowl) / Math.max(0.05, planes.zFront - planes.zCowl), 0, 1);
+      return lerp(halfW, xNoseOut, smoothTaper(u)) + barrel * (1 - u);
+    }
+    if (z <= planes.zCabBack) {
+      const u = clamp((planes.zCabBack - z) / Math.max(0.05, planes.zCabBack - planes.zRear), 0, 1);
+      return lerp(halfW, xTailOut, smoothTaper(u)) + barrel * (1 - u);
+    }
+    return halfW + barrel;
   };
   const xSeamAt = (z: number): number => planes.xSeam * (xBeltAt(z) / Math.max(0.2, halfW));
   const beltAt = (z: number): number => {
@@ -327,7 +340,8 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
     const xb = xBeltAt(z);
     if (y <= frame.beltY) {
       const tt = clamp((y - frame.ySill) / Math.max(0.05, beltAt(z) - frame.ySill), 0, 1);
-      return xb - spec.rockerTuckM * (1 - tt);
+      const belly = 0.014 * Math.sin(Math.PI * tt);
+      return xb - spec.rockerTuckM * (1 - tt) * (1 - 0.35 * tt) + belly;
     }
     const tt = clamp((y - frame.beltY) / Math.max(0.05, frame.roofY - frame.beltY), 0, 1);
     return xb + (frame.xRoofOut - halfW) * tt;
@@ -359,12 +373,13 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
     return shape.characterLineDepthM * Math.exp(-u * u);
   };
   const wallXAt = (z: number, y: number): number => xOutAt(z, y) + creaseAt(z, y) + flareAt(z, y);
+  const rearDeckCrown = bodyKind === 'pickup' ? 0 : shape.hoodCrownM * 0.65;
   const crownAt = (z: number): number => {
     if (z >= planes.zCowl) return shape.hoodCrownM;
-    if (z >= frame.zRoofFront) return lerp(shape.roofCrownM, shape.hoodCrownM, (z - frame.zRoofFront) / (planes.zCowl - frame.zRoofFront));
+    if (z >= frame.zRoofFront) return lerp(shape.roofCrownM, shape.hoodCrownM, (z - frame.zRoofFront) / Math.max(0.05, planes.zCowl - frame.zRoofFront));
     if (z >= frame.zRoofRear) return shape.roofCrownM;
-    if (z > planes.zCabBack) return lerp(0, shape.roofCrownM, (z - planes.zCabBack) / (frame.zRoofRear - planes.zCabBack));
-    return 0;
+    if (z > planes.zCabBack) return lerp(rearDeckCrown, shape.roofCrownM, (z - planes.zCabBack) / Math.max(0.05, frame.zRoofRear - planes.zCabBack));
+    return rearDeckCrown;
   };
   const topAt = (z: number): number => {
     if (z >= frame.zRoofRear && z <= frame.zRoofFront) return frame.roofY;
@@ -464,8 +479,12 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
     const outerRows = resample(outerTop, NA1).slice(1);
     const innerRows = resample(crownPoly(xSeamEff, 0), NA2).slice(1);
     innerRows[innerRows.length - 1] = [0, yTop];
+    const isFrontEnd = s === stations.length - 1;
     for (const [x, y] of [...sideRows, ...greenRows, ...outerRows, ...innerRows]) {
-      half.push([qMm(x), qMm(y), qMm(isRearEnd ? rearZAt(y) : zs)]);
+      const xRef = Math.max(0.2, xBeltAt(zs));
+      const u = clamp(x / xRef, 0, 1);
+      const endBow = isRearEnd ? -0.022 * (1 - u * u) : isFrontEnd ? 0.028 * (1 - u * u) : 0;
+      half.push([qMm(x), qMm(y), qMm((isRearEnd ? rearZAt(y) : zs) + endBow)]);
     }
 
     for (let side = 0; side < 2; side++) {
@@ -555,15 +574,14 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
     }
   }
 
-  // End caps: fan from the section centroid over the closed section loop.
-  const cap = (s: number, tag: HullPanelId, outward: number): void => {
-    const loop: number[] = [];
-    for (let r = 0; r < R; r++) loop.push(idx[0][s][r]);
-    for (let r = R - 2; r >= 0; r--) loop.push(idx[1][s][r]);
-    const ring = loop.filter((v, i) => v !== loop[(i + loop.length - 1) % loop.length]);
+  // End caps: fan closed loops; split rear transom at `seamRow` on pickup/coupe/sedan so
+  // `tail_corner_l/r` wrap cleanly around the taillight pillars while `tailgate` spans only [-xSeam, +xSeam].
+  const fanLoop = (rawLoop: number[], tag: HullPanelId, outward: number): void => {
+    const ring = rawLoop.filter((v, i) => v !== rawLoop[(i + rawLoop.length - 1) % rawLoop.length]);
+    if (ring.length < 3) return;
     const c: [number, number, number] = [0, 0, 0];
     for (const v of ring) for (let k = 0; k < 3; k++) c[k] += positions[v][k] / ring.length;
-    c[0] = 0;
+    c[0] = qMm(c[0]);
     c[1] = qMm(c[1]);
     c[2] = qMm(c[2]);
     const ci = positions.push(c) - 1;
@@ -574,8 +592,41 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
       else pushTri(ci, a, b, tag);
     }
   };
-  cap(0, bodyKind === 'minivan' || bodyKind === 'suv' ? 'liftgate' : 'tailgate', -1);
-  cap(stations.length - 1, 'nose', 1);
+  const capFull = (s: number, tag: HullPanelId, outward: number): void => {
+    const loop: number[] = [];
+    for (let r = 0; r < R; r++) loop.push(idx[0][s][r]);
+    for (let r = R - 2; r >= 0; r--) loop.push(idx[1][s][r]);
+    fanLoop(loop, tag, outward);
+  };
+  if (bodyKind === 'minivan' || bodyKind === 'suv') {
+    capFull(0, 'liftgate', -1);
+  } else {
+    const pBotL = positions[idx[0][0][0]];
+    const pSeamTopL = positions[idx[0][0][seamRow]];
+    const xSeamRearBot = qMm(Math.min(Math.abs(pBotL[0]) - 0.02, Math.abs(pSeamTopL[0])));
+    const xRefRear = Math.max(0.2, xBeltAt(stations[0]));
+    const uSeam = clamp(xSeamRearBot / xRefRear, 0, 1);
+    const zBotBase = rearZAt(pBotL[1]);
+    const zBotSeam = qMm(zBotBase - 0.022 * (1 - uSeam * uSeam));
+    const vBotSeamL = positions.push([xSeamRearBot, pBotL[1], zBotSeam]) - 1;
+    const vBotSeamR = positions.push([-xSeamRearBot, pBotL[1], zBotSeam]) - 1;
+
+    const leftCornerLoop: number[] = [vBotSeamL];
+    for (let r = 0; r <= seamRow; r++) leftCornerLoop.push(idx[0][0][r]);
+    fanLoop(leftCornerLoop, 'tail_corner_l', -1);
+
+    const rightCornerLoop: number[] = [];
+    for (let r = seamRow; r >= 0; r--) rightCornerLoop.push(idx[1][0][r]);
+    rightCornerLoop.push(vBotSeamR);
+    fanLoop(rightCornerLoop, 'tail_corner_r', -1);
+
+    const centerTailLoop: number[] = [vBotSeamL];
+    for (let r = seamRow; r < R; r++) centerTailLoop.push(idx[0][0][r]);
+    for (let r = R - 2; r >= seamRow; r--) centerTailLoop.push(idx[1][0][r]);
+    centerTailLoop.push(vBotSeamR);
+    fanLoop(centerTailLoop, 'tailgate', -1);
+  }
+  capFull(stations.length - 1, 'nose', 1);
 
   // Wheelhouse & sill apron: mates flush against the inner skin of the lower arch/sill edge (`|p[0]| - t`)
   // with zero air gap above the tire and zero protrusion past the outer fender/bed wall.

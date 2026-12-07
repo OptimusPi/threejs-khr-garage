@@ -59,23 +59,23 @@ export function buildInteriorAssembly(ctx: VehicleBuildContext): void {
   chassisGroup.add(dash);
   registerPart('dashboard', dash, 14, [0, dashY, dashZ]);
 
-  // Rearview Mirror
+  // Sleek contoured Rearview Mirror
   const rv = new THREE.Group();
   rv.name = 'mirror_rearview';
-  const rvDrop = 0.09;
-  rv.position.set(0, roofY - rvDrop, zRoofFront - 0.04);
-  const rvHousingH = 0.055;
-  const rvStemBot = rvHousingH * 0.5;
+  const rvDrop = 0.085;
+  rv.position.set(0, roofY - rvDrop, zRoofFront - 0.045);
+  const rvHousingH = 0.048;
+  const rvStemBot = rvHousingH * 0.45;
   const rvStemTop = rvDrop - wallT;
   const rvStemH = Math.max(0.02, rvStemTop - rvStemBot);
   rv.add(
-    boxPart('mirror_rearview_body', [0.2, rvHousingH, 0.025], [0, 0, 0], mats.trim, flatShading),
-    boxPart('mirror_rearview_plane', [0.18, 0.045, 0.006], [0, 0, -0.0155], mats.mirror, false),
-    boxPart('mirror_rearview_stem', [0.014, rvStemH, 0.014], [0, rvStemBot + rvStemH * 0.5, 0], mats.trim, flatShading),
-    boxPart('mirror_rearview_mount', [0.042, 0.008, 0.032], [0, rvStemTop - 0.004, 0], mats.trim, flatShading),
+    filletedPlate('mirror_rearview_body', [0.195, rvHousingH, 0.020], [0, 0, 0], mats.trim, 0.34, flatShading),
+    filletedPlate('mirror_rearview_plane', [0.180, rvHousingH * 0.80, 0.005], [0, 0, -0.011], mats.mirror, 0.32, false),
+    boxPart('mirror_rearview_stem', [0.011, rvStemH, 0.011], [0, rvStemBot + rvStemH * 0.5, 0.004], mats.trim, flatShading),
+    filletedPlate('mirror_rearview_mount', [0.036, 0.008, 0.028], [0, rvStemTop - 0.004, 0.006], mats.trim, 0.3, flatShading),
   );
   chassisGroup.add(rv);
-  registerPart('mirror_rearview', rv, 0.3, [0, roofY - 0.09, zRoofFront - 0.04]);
+  registerPart('mirror_rearview', rv, 0.3, [0, roofY - rvDrop, zRoofFront - 0.045]);
 
   // Steering Wheel + Column + Hand IK
   const driverX = Math.min(W * 0.21, Math.max(0.16, xWellIn - 0.16));
@@ -203,44 +203,89 @@ export function buildInteriorAssembly(ctx: VehicleBuildContext): void {
     extrudeProfile(
       name,
       [
-        [-0.052, 0],
-        [0.048, 0],
-        [0.022, backH],
-        [-0.068, backH],
+        [-0.046, 0],
+        [0.052, 0],
+        [0.012, backH * 0.58],
+        [-0.014, backH],
+        [-0.072, backH * 0.96],
+        [-0.064, backH * 0.42],
       ],
       [],
       makePlaneBasis3D([xCenter - w * 0.5, yBot, zCenter], [0, 0, 1], [0, 1, 0]),
       w,
       seatMat,
-      { cornerRadiusM: 0.02, cornerSegs: 2, flatShading },
+      { cornerRadiusM: 0.022, cornerSegs: 2, flatShading },
     );
+
+  const buildHeadrestAssembly = (prefix: string, w: number, xCenter: number, yBackTop: number, zBackTop: number) => {
+    const headH = Math.min(0.115, Math.max(0.078, maxHeadRoom - backH - 0.035));
+    const hw = Math.min(0.20, w * 0.54);
+    const postGap = 0.022;
+    const postLen = postGap + 0.028;
+    const hg = new THREE.Group();
+    hg.name = `${prefix}_headrest_group`;
+    for (const ps of [-1, 1] as const) {
+      const post = new THREE.Mesh(
+        finalizeGeometry(new THREE.CylinderGeometry(0.006, 0.006, postLen, 6), { flatShading, forceBoxUVs: true }),
+        mats.trim,
+      );
+      post.name = `${prefix}_headrest_post_${ps > 0 ? 'l' : 'r'}`;
+      post.position.set(xCenter + ps * hw * 0.28, yBackTop + postGap * 0.5, zBackTop);
+      post.rotation.x = -0.14;
+      hg.add(post);
+    }
+    const pad = extrudeProfile(
+      `${prefix}_headrest`,
+      [
+        [-0.034, 0],
+        [0.038, 0.006],
+        [0.030, headH],
+        [-0.038, headH * 0.92],
+      ],
+      [],
+      makePlaneBasis3D([xCenter - hw * 0.5, yBackTop + postGap, zBackTop], [0, 0, 1], [0, 1, 0]),
+      hw,
+      seatMat,
+      { cornerRadiusM: 0.018, cornerSegs: 2, flatShading },
+    );
+    hg.add(pad);
+    return hg;
+  };
 
   if (loadout.seatStyle === 'bench') {
     const bench = new THREE.Group();
     bench.name = 'seat_bench';
+    const yBackTop = seatY + 0.04 + backH;
+    const zBackTop = seatZ - 0.21;
     bench.add(
-      filletedPlate('seat_bench_pedestal', [seatSpanW * VEHICLE_GAUGE.seatPedestalWidthFraction, pedestalH, pedestalD], [0, pedestalCenterY, seatZ], seatMat, 0.12, flatShading),
+      filletedPlate('seat_bench_pedestal', [seatSpanW * VEHICLE_GAUGE.seatPedestalWidthFraction, pedestalH, pedestalD], [0, pedestalCenterY, seatZ], mats.trim, 0.12, flatShading),
       buildSeatCushionMesh('seat_bench_cushion', seatSpanW, 0, seatY, seatZ),
       buildSeatBackMesh('seat_bench_back', Math.max(0.3, seatSpanW - 0.02), 0, seatY + 0.04, seatZ - 0.17),
+      buildHeadrestAssembly('seat_bench_l', 0.38, driverX, yBackTop, zBackTop),
+      buildHeadrestAssembly('seat_bench_r', 0.38, -driverX, yBackTop, zBackTop),
       makeSocket('IK_Hips_Driver', [driverX, seatY + cushionH, seatZ]),
       makeSocket('IK_Hips_Passenger', [-driverX, seatY + cushionH, seatZ]),
     );
     chassisGroup.add(bench);
     registerPart('seat_bench', bench, 32, [0, seatY + 0.2, seatZ]);
   } else {
-    const headH = Math.min(0.13, Math.max(0.08, maxHeadRoom - backH - 0.04));
     const bucketW = Math.min(0.42, seatSpanW * 0.45);
     const sxAbs = Math.min(driverX, seatSpanW * 0.5 - bucketW * 0.5);
+    const yBackTop = seatY + 0.04 + backH;
+    const zBackTop = seatZ - 0.20;
     for (const s of [-1, 1] as const) {
       const sName = s > 0 ? 'seat_fl' : 'seat_fr';
       const sx = s * sxAbs;
+      const bolsterW = 0.048;
       const sg = new THREE.Group();
       sg.name = sName;
       sg.add(
-        filletedPlate(`${sName}_pedestal`, [bucketW * VEHICLE_GAUGE.seatPedestalWidthFraction, pedestalH, pedestalD], [sx, pedestalCenterY, seatZ], seatMat, 0.12, flatShading),
-        buildSeatCushionMesh(`${sName}_base`, bucketW, sx, seatY, seatZ),
-        buildSeatBackMesh(`${sName}_back`, bucketW - 0.02, sx, seatY + 0.04, seatZ - 0.16),
-        filletedPlate(`${sName}_headrest`, [Math.min(0.22, bucketW * 0.6), headH, 0.075], [sx, seatY + 0.06 + backH + headH * 0.5, seatZ - 0.21], seatMat, 0.26, flatShading),
+        filletedPlate(`${sName}_pedestal`, [bucketW * VEHICLE_GAUGE.seatPedestalWidthFraction, pedestalH, pedestalD], [sx, pedestalCenterY, seatZ], mats.trim, 0.12, flatShading),
+        buildSeatCushionMesh(`${sName}_base`, bucketW - bolsterW * 0.8, sx, seatY, seatZ),
+        filletedPlate(`${sName}_bolster_l`, [bolsterW, cushionH * 1.18, cushionD * 0.92], [sx + (bucketW - bolsterW) * 0.5, seatY + 0.016, seatZ], seatMat, 0.36, flatShading),
+        filletedPlate(`${sName}_bolster_r`, [bolsterW, cushionH * 1.18, cushionD * 0.92], [sx - (bucketW - bolsterW) * 0.5, seatY + 0.016, seatZ], seatMat, 0.36, flatShading),
+        buildSeatBackMesh(`${sName}_back`, bucketW - 0.03, sx, seatY + 0.04, seatZ - 0.16),
+        buildHeadrestAssembly(sName, bucketW, sx, yBackTop, zBackTop),
         makeSocket(s > 0 ? 'IK_Hips_Driver' : 'IK_Hips_Passenger', [sx, seatY + cushionH, seatZ]),
       );
       chassisGroup.add(sg);

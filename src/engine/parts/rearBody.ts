@@ -129,7 +129,6 @@ export function buildRearBodyAssembly(ctx: VehicleBuildContext): void {
   const planes = hull.planes;
   const frame = hull.frame;
 
-  const rubY = ySill + (beltY - ySill) * 0.30;
   const rearMidZ = (planes.zCabBack + planes.zRear) * 0.5;
 
   if (isPickup) {
@@ -144,17 +143,6 @@ export function buildRearBodyAssembly(ctx: VehicleBuildContext): void {
         truckbed.add(mesh);
         partsByName.set(name, mesh);
       }
-      const bedSpanZ = Math.max(0.24, planes.zCabBack - planes.zTailCorner - 0.08);
-      const bedRubZ = (planes.zCabBack + planes.zTailCorner) * 0.5;
-      truckbed.add(
-        boxPart(
-          `bed_rub_${s > 0 ? 'l' : 'r'}`,
-          [0.014, 0.036, Math.min(bedSpanZ, Math.max(0.2, planes.zCabBack - (axlesZ[axlesZ.length - 1]! + wheelR + 0.08)))],
-          [s * (surface.wallXAt(bedRubZ, rubY) + 0.005), rubY, (planes.zCabBack + axlesZ[axlesZ.length - 1]! + wheelR + 0.06) * 0.5],
-          mats.trim,
-          flatShading,
-        ),
-      );
     }
     chassisGroup.add(truckbed);
     registerPart('truckbed', truckbed, r3(spec.baseMassKg * 0.11), [0, (ySill + beltY) * 0.5, rearMidZ]);
@@ -180,13 +168,24 @@ export function buildRearBodyAssembly(ctx: VehicleBuildContext): void {
     tgGroup.position.set(tgPiv[0], tgPiv[1], tgPiv[2]);
     const tgMesh = buildHullPanelMesh('tailgate_panel', 'tailgate', mats.panel('tailgate'), tgPiv);
     if (tgMesh) tgGroup.add(tgMesh);
+    const tgLatchY = yRearBelt - 0.072;
+    const tgLatchFrac = THREE.MathUtils.clamp((tgLatchY - ySill) / Math.max(0.05, yRearBelt - ySill), 0, 1);
+    const tgSkinZ = planes.zRear + (zRearTop - planes.zRear) * tgLatchFrac - 0.022;
     tgGroup.add(
       filletedPlate(
-        'tailgate_latch',
-        [0.18, 0.036, 0.016],
-        [0, yRearBelt - 0.075 - tgPiv[1], zRearTop - tgPiv[2] - 0.008],
+        'tailgate_latch_cup',
+        [0.145, 0.030, 0.005],
+        [0, tgLatchY - tgPiv[1], tgSkinZ - tgPiv[2] - 0.002],
         mats.trim,
-        0.28,
+        0.32,
+        flatShading,
+      ),
+      filletedPlate(
+        'tailgate_latch',
+        [0.105, 0.012, 0.009],
+        [0, tgLatchY + 0.004 - tgPiv[1], tgSkinZ - tgPiv[2] - 0.006],
+        mats.trim,
+        0.35,
         flatShading,
       ),
     );
@@ -353,19 +352,37 @@ export function buildRearBodyAssembly(ctx: VehicleBuildContext): void {
     colliderSize: rearBumpColSize,
   });
 
-  // Taillights
-  const tlH = Math.min(0.22, Math.max(0.09, yRearBelt - yRearBumpTop - 2 * U));
-  const tlW = Math.max(0.04, xTailOut - xSeamRear - 0.01);
-  const tlX = (xSeamRear + xTailOut) * 0.5;
-  const tlDepth = U;
-  const tlMidY = yRearBelt - tlH * 0.5 - U;
+  // Recessed 3-segment corner taillights seated strictly inside `tail_corner` outer pillars (never overlapping tailgate!)
+  const pillarSpanX = Math.max(0.065, xTailOut - xSeamRear);
+  const tlW = Math.min(0.095, Math.max(0.044, pillarSpanX * 0.68));
+  const tlH = Math.min(0.21, Math.max(0.095, (yRearBelt - yRearBumpTop) * 0.62));
+  const tlX = xSeamRear + pillarSpanX * 0.54;
+  const tlDepth = 0.010;
+  const tlMidY = yRearBelt - tlH * 0.5 - 0.035;
   const tlFrac = THREE.MathUtils.clamp((tlMidY - ySill) / Math.max(0.05, yRearBelt - ySill), 0, 1);
-  const tlZ = zRear + (zRearTop - zRear) * tlFrac;
+  const tlRakeRad = Math.atan2(zRearTop - zRear, Math.max(0.1, yRearBelt - ySill));
+  const tlU = THREE.MathUtils.clamp(tlX / Math.max(0.2, xTailOut), 0, 1);
+  const tlZ = zRear + (zRearTop - zRear) * tlFrac - 0.022 * (1 - tlU * tlU);
+  const lensW = tlW * 0.82;
+  const lensT = 0.005;
+  const brakeH = tlH * 0.46;
+  const turnH = tlH * 0.22;
+  const revH = tlH * 0.16;
   for (const s of [-1, 1] as const) {
     const side = s > 0 ? 'rl' : 'rr';
-    const tl = filletedPlate(`taillight_${side}`, [tlW, tlH, tlDepth], [s * tlX, tlMidY, tlZ - tlDepth * 0.5], mats.taillight, 0.22, flatShading);
-    tl.add(makeSocket(`Socket_Taillight_${side.toUpperCase()}`, [0, 0, -tlDepth * 0.5]));
+    const tl = new THREE.Group();
+    tl.name = `taillight_${side}`;
+    tl.position.set(s * tlX, tlMidY, tlZ);
+    tl.rotation.x = -tlRakeRad;
+    tl.add(
+      filletedPlate(`taillight_${side}_bezel`, [tlW, tlH, tlDepth], [0, 0, -tlDepth * 0.35], mats.trim, 0.28, flatShading),
+      filletedPlate(`taillight_${side}_brake`, [lensW, brakeH, lensT], [0, tlH * 0.23, -tlDepth * 0.72], mats.taillight, 0.24, flatShading),
+      filletedPlate(`taillight_${side}_turn`, [lensW, turnH, lensT], [0, -tlH * 0.14, -tlDepth * 0.72], mats.amber, 0.24, flatShading),
+      filletedPlate(`taillight_${side}_rev`, [lensW, revH, lensT], [0, -tlH * 0.36, -tlDepth * 0.72], mats.headlight, 0.24, flatShading),
+      makeSocket(`Socket_Taillight_${side.toUpperCase()}`, [0, 0, -tlDepth]),
+    );
     chassisGroup.add(tl);
     registerPart(tl.name, tl, 1.5, [s * tlX, tlMidY, tlZ - tlDepth * 0.5]);
   }
+  void wheelR;
 }

@@ -176,7 +176,25 @@ export function buildDoorAssemblies(ctx: VehicleBuildContext): void {
   };
 
   const doorFrontMat = mats.panel('door_front');
-  const rubY = ySill + (beltY - ySill) * 0.30;
+  const buildFlushDoorHandle = (
+    name: string,
+    socketName: string,
+    hx: number,
+    hy: number,
+    hz: number,
+    piv: Vec3,
+    s: 1 | -1,
+  ): THREE.Group => {
+    const hg = new THREE.Group();
+    hg.name = name;
+    hg.position.set(hx - piv[0], hy - piv[1], hz - piv[2]);
+    hg.add(
+      filletedPlate(`${name}_cup`, [0.006, 0.030, 0.118], [s * 0.002, 0, 0], mats.trim, 0.35, flatShading),
+      filletedPlate(`${name}_bar`, [0.014, 0.015, 0.106], [s * 0.010, 0.002, 0], mats.trim, 0.4, flatShading),
+      makeSocket(socketName, [s > 0 ? 0.052 : -0.052, 0, 0]),
+    );
+    return hg;
+  };
 
   // Front Doors (`door_fl`, `door_fr`)
   for (const s of [1, -1] as const) {
@@ -191,71 +209,63 @@ export function buildDoorAssemblies(ctx: VehicleBuildContext): void {
     const panelMesh = buildHullPanelMesh(`door_panel_${side}`, doorId, doorFrontMat, piv);
     if (panelMesh) doorGroup.add(panelMesh);
 
-    const doorSpanZ = Math.max(0.35, planes.zCowl - planes.zDoorRear);
     const doorMidZ = (planes.zCowl + planes.zDoorRear) * 0.5;
+    const handleZ = planes.zDoorRear + 0.11;
+    const handleY = beltY - 0.052;
+    const handleX = s * surface.wallXAt(handleZ, handleY);
     doorGroup.add(
-      boxPart(
-        `door_rub_${side}`,
-        [0.014, 0.038, Math.max(0.24, doorSpanZ - 0.06)],
-        [s * (surface.wallXAt(doorMidZ, rubY) + 0.005) - piv[0], rubY - piv[1], doorMidZ - piv[2]],
-        mats.trim,
-        flatShading,
-      ),
+      buildFlushDoorHandle(`door_handle_${side}`, `IK_DoorHandle_${side.toUpperCase()}`, handleX, handleY, handleZ, piv, s),
     );
 
-    const handleZ = planes.zDoorRear + 0.10;
-    const handleY = beltY - 0.045;
-    const handleX = s * (surface.wallXAt(handleZ, handleY) + 0.012);
-    const handle = boxPart(
-      `door_handle_${side}`,
-      [0.022, 0.044, 0.12],
-      [handleX - piv[0], handleY - piv[1], handleZ - piv[2]],
-      mats.trim,
-      flatShading,
-    );
-    handle.add(makeSocket(`IK_DoorHandle_${side.toUpperCase()}`, [s > 0 ? 0.052 : -0.052, 0, 0]));
-    doorGroup.add(handle);
-
-    // Side Mirror: mounted cleanly on the outer door skin below beltline, aft of the A-pillar sweep,
-    // with stalk starting flush at the skin and extending strictly outboard (zero A-pillar stab!).
-    const mw = loadout.mirrorStyle === 'tow' ? 0.22 : loadout.mirrorStyle === 'aero' ? 0.14 : 0.17;
-    const mh = loadout.mirrorStyle === 'tow' ? 0.18 : 0.11;
-    const mirrorDepth = 0.085;
-    const zMirror = Math.max(planes.zDoorRear + 0.16, planes.zCowl - 0.15);
-    const yMirrorBase = beltY - 0.028;
+    // Swept corner-sail aerodynamic side mirror mounted near the front beltline corner
+    const mw = loadout.mirrorStyle === 'tow' ? 0.21 : loadout.mirrorStyle === 'aero' ? 0.145 : 0.168;
+    const mh = loadout.mirrorStyle === 'tow' ? 0.165 : 0.105;
+    const mirrorDepth = 0.088;
+    const zMirror = Math.max(planes.zDoorRear + 0.18, planes.zCowl - 0.10);
+    const yMirrorBase = beltY - 0.022;
     const [skinX] = surface.outerSkinPoint(zMirror, yMirrorBase, s);
-    const stalkLen = 0.055;
+    const stalkLen = loadout.mirrorStyle === 'tow' ? 0.072 : 0.042;
 
     const mg = new THREE.Group();
     mg.name = `mirror_${side}`;
     mg.position.set(skinX - piv[0], yMirrorBase - piv[1], zMirror - piv[2]);
+    mg.rotation.y = s * -0.16;
 
-    const stalk = filletedPlate(
+    const sail = loftSections(
       `mirror_stalk_${side}`,
-      [stalkLen, mh * 0.28, mirrorDepth * 0.52],
-      [s * (stalkLen * 0.5 - 0.004), mh * 0.26, -mirrorDepth * 0.35],
+      { z: -mirrorDepth * 0.52, yBot: -0.008, yTop: mh * 0.42, halfWBot: stalkLen * 0.55, halfWTop: stalkLen * 0.48 },
+      { z: 0.018, yBot: 0.0, yTop: mh * 0.22, halfWBot: stalkLen * 0.38, halfWTop: stalkLen * 0.28 },
       mats.trim,
-      0.2,
       flatShading,
     );
-    const housingCenterX = s * (stalkLen + mw * 0.46);
+    sail.position.x = s * (stalkLen * 0.44);
+
+    const housingCenterX = s * (stalkLen + mw * 0.45);
     const housing = loftSections(
       `mirror_housing_${side}`,
-      { z: -mirrorDepth, yBot: 0.008, yTop: mh - 0.006, halfWBot: mw * 0.44, halfWTop: mw * 0.48 },
-      { z: 0, yBot: mh * 0.18, yTop: mh * 0.84, halfWBot: mw * 0.36, halfWTop: mw * 0.32 },
+      { z: -mirrorDepth, yBot: 0.006, yTop: mh, halfWBot: mw * 0.46, halfWTop: mw * 0.49 },
+      { z: -0.008, yBot: mh * 0.22, yTop: mh * 0.86, halfWBot: mw * 0.34, halfWTop: mw * 0.30 },
       doorFrontMat,
       flatShading,
     );
     housing.position.x = housingCenterX;
     mg.add(
-      stalk,
+      sail,
       housing,
       filletedPlate(
+        `mirror_bezel_${side}`,
+        [mw * 0.90, mh * 0.88, 0.006],
+        [housingCenterX, mh * 0.52, -mirrorDepth - 0.001],
+        mats.trim,
+        0.26,
+        flatShading,
+      ),
+      filletedPlate(
         `mirror_plane_${side}`,
-        [mw * 0.82, mh * 0.76, 0.008],
-        [housingCenterX, mh * 0.5, -mirrorDepth - 0.003],
+        [mw * 0.80, mh * 0.76, 0.005],
+        [housingCenterX, mh * 0.52, -mirrorDepth - 0.004],
         mats.mirror,
-        0.22,
+        0.26,
         false,
       ),
     );
@@ -315,27 +325,13 @@ export function buildDoorAssemblies(ctx: VehicleBuildContext): void {
 
       const panelMesh = buildHullPanelMesh(`door_panel_${side}`, doorId, doorRearMat, piv);
       if (panelMesh) doorGroup.add(panelMesh);
+      const rHandleZ = zRearDoorBack + 0.11;
+      const rHandleY = beltY - 0.052;
+      const rHandleX = s * surface.wallXAt(rHandleZ, rHandleY);
       doorGroup.add(
-        boxPart(
-          `door_rub_${side}`,
-          [0.014, 0.038, Math.max(0.2, rSpanZ - 0.06)],
-          [s * (surface.wallXAt(rMidZ, rubY) + 0.005) - piv[0], rubY - piv[1], rMidZ - piv[2]],
-          mats.trim,
-          flatShading,
-        ),
+        buildFlushDoorHandle(`door_handle_${side}`, `IK_DoorHandle_${side.toUpperCase()}`, rHandleX, rHandleY, rHandleZ, piv, s),
       );
-      const rHandleZ = zRearDoorBack + 0.10;
-      const rHandleY = beltY - 0.045;
-      const rHandleX = s * (surface.wallXAt(rHandleZ, rHandleY) + 0.012);
-      const handle = boxPart(
-        `door_handle_${side}`,
-        [0.022, 0.044, 0.12],
-        [rHandleX - piv[0], rHandleY - piv[1], rHandleZ - piv[2]],
-        mats.trim,
-        flatShading,
-      );
-      handle.add(makeSocket(`IK_DoorHandle_${side.toUpperCase()}`, [s > 0 ? 0.052 : -0.052, 0, 0]));
-      doorGroup.add(handle);
+      void rSpanZ;
 
       chassisGroup.add(doorGroup);
       registerPart(`door_${side}`, doorGroup, 19.5, [s * xOut, (ySill + roofY) * 0.5, rMidZ], true);
@@ -381,27 +377,12 @@ export function buildDoorAssemblies(ctx: VehicleBuildContext): void {
       doorGroup.name = slideName;
       const panelMesh = buildHullPanelMesh(`door_slide_panel_${side}`, doorId, doorSlideMat, carrierPiv);
       if (panelMesh) doorGroup.add(panelMesh);
+      const sHandleZ = zSlideFront - 0.11;
+      const sHandleY = beltY - 0.052;
+      const sHandleX = s * surface.wallXAt(sHandleZ, sHandleY);
       doorGroup.add(
-        boxPart(
-          `door_rub_slide_${side}`,
-          [0.014, 0.038, Math.max(0.24, slideSpanZ - 0.06)],
-          [s * (surface.wallXAt(slideMidZ, rubY) + 0.005) - carrierPiv[0], rubY - carrierPiv[1], slideMidZ - carrierPiv[2]],
-          mats.trim,
-          flatShading,
-        ),
+        buildFlushDoorHandle(`door_handle_slide_${side}`, `IK_DoorHandle_SLIDE_${side.toUpperCase()}`, sHandleX, sHandleY, sHandleZ, carrierPiv, s),
       );
-      const sHandleZ = zSlideFront - 0.10;
-      const sHandleY = beltY - 0.045;
-      const sHandleX = s * (surface.wallXAt(sHandleZ, sHandleY) + 0.012);
-      const handle = boxPart(
-        `door_handle_slide_${side}`,
-        [0.022, 0.044, 0.12],
-        [sHandleX - carrierPiv[0], sHandleY - carrierPiv[1], sHandleZ - carrierPiv[2]],
-        mats.trim,
-        flatShading,
-      );
-      handle.add(makeSocket(`IK_DoorHandle_SLIDE_${side.toUpperCase()}`, [s > 0 ? 0.052 : -0.052, 0, 0]));
-      doorGroup.add(handle);
       carrierGroup.add(doorGroup);
       chassisGroup.add(carrierGroup);
 

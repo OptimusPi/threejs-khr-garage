@@ -1,11 +1,10 @@
 import * as THREE from 'three';
-import { boxPart, loftSections } from '../cad';
+import { boxPart, filletedPlate, loftSections } from '../cad';
 import { r3, type VehicleBuildContext } from './buildContext';
 import { VEHICLE_GAUGE } from '../vehicleSpecs';
 
 /**
- * Builds the cab greenhouse shell, CHMSL, surface-inset firewall/backwall bulkheads,
- * surface-inset jamb backing strips (guaranteed zero poke-through past the A-pillar/shoulder),
+ * Builds the cab greenhouse shell, flush header CHMSL, surface-inset firewall/backwall bulkheads,
  * windshield/backlight/quarter glass, and optional prismatic moonroof.
  */
 export function buildCabAssembly(ctx: VehicleBuildContext): void {
@@ -21,60 +20,17 @@ export function buildCabAssembly(ctx: VehicleBuildContext): void {
   const cabMesh = buildHullPanelMesh('cab_shell', 'cab', mats.panel('cab_roof'));
   if (cabMesh) cabGroup.add(cabMesh);
 
-  const chmslH = 0.024;
-  cabGroup.add(boxPart('cab_chmsl', [0.24, chmslH, 0.024], [0, roofY + chmslH * 0.5, zRoofRear + 0.036], mats.chmsl, flatShading));
-
-  // Surface-inset B/C-pillar shut-line backing flanges: strictly inside `safeInteriorHalfW`
-  // at both sill, belt, and roof stations so zero shards can ever poke through the yellow greenhouse.
-  const flangeT = 0.012;
-  const flangeClear = wallT + 0.016;
-  const flangeZStops = [
-    planes.zDoorRear,
-    ...(planes.zRearDoorRear !== undefined ? [planes.zRearDoorRear] : []),
-  ];
-  for (let fi = 0; fi < flangeZStops.length; fi++) {
-    const zFlange = flangeZStops[fi]!;
-    const yLowerBot = ySill + 0.012;
-    const yLowerTop = beltY - 0.012;
-    const lowerH = Math.max(0.1, yLowerTop - yLowerBot);
-    const xLowerSafe = Math.min(
-      surface.safeInteriorHalfW(zFlange, yLowerBot, flangeClear),
-      surface.safeInteriorHalfW(zFlange, yLowerTop, flangeClear),
-    ) - flangeT * 0.5;
-
-    const yUpperBot = beltY + 0.012;
-    const yUpperTop = Math.min(surface.topAt(zFlange) - wallT - 0.02, roofY - 0.03);
-    const upperH = yUpperTop - yUpperBot;
-    const xUpperBot = surface.safeInteriorHalfW(zFlange, yUpperBot, flangeClear) - flangeT * 0.5;
-    const xUpperTop = surface.safeInteriorHalfW(zFlange, yUpperTop, flangeClear) - flangeT * 0.5;
-
-    for (const s of [1, -1] as const) {
-      const tag = s > 0 ? 'l' : 'r';
-      cabGroup.add(
-        boxPart(
-          `jamb_backing_lower_${fi}_${tag}`,
-          [flangeT, lowerH, 0.038],
-          [s * xLowerSafe, (yLowerBot + yLowerTop) * 0.5, zFlange],
-          mats.trim,
-          flatShading,
-        ),
-      );
-      if (upperH > 0.08 && xUpperTop > 0.12) {
-        const dx = xUpperBot - xUpperTop;
-        const upperLen = Math.hypot(dx, upperH);
-        const upperTilt = Math.atan2(dx, upperH);
-        const upperPost = boxPart(
-          `jamb_backing_upper_${fi}_${tag}`,
-          [flangeT, upperLen, 0.032],
-          [s * ((xUpperBot + xUpperTop) * 0.5), (yUpperBot + yUpperTop) * 0.5, zFlange],
-          mats.trim,
-          flatShading,
-        );
-        upperPost.rotation.z = s * upperTilt;
-        cabGroup.add(upperPost);
-      }
-    }
-  }
+  // Flush rear-header CHMSL tucked into the upper rear cab header above the backlight (never stacked above roofY!)
+  const headerSlopeRad = Math.atan2(Math.max(0.02, zRoofRear - planes.zCabBack), Math.max(0.12, roofY - beltY));
+  const chmslGroup = new THREE.Group();
+  chmslGroup.name = 'cab_chmsl';
+  chmslGroup.position.set(0, roofY - 0.018, zRoofRear - 0.008);
+  chmslGroup.rotation.x = headerSlopeRad;
+  chmslGroup.add(
+    filletedPlate('cab_chmsl_bezel', [0.25, 0.020, 0.010], [0, 0, 0], mats.trim, 0.35, flatShading),
+    filletedPlate('cab_chmsl_lens', [0.22, 0.012, 0.006], [0, 0, -0.005], mats.chmsl, 0.35, flatShading),
+  );
+  cabGroup.add(chmslGroup);
 
   chassisGroup.add(cabGroup);
   registerPart('cab_roof', cabGroup, r3(spec.baseMassKg * 0.09 + 4), [0, (beltY + roofY) * 0.5, (zRoofFront + zRoofRear) * 0.5]);
