@@ -210,6 +210,8 @@ export const TestPadDock: React.FC<TestPadDockProps> = ({
           <span><kbd className="px-1.5 py-0.5 rounded-xs bg-[var(--surface-canvas)] border border-[var(--border-hairline)] font-mono text-amber-300">C</kbd> Brake</span>
           <span>·</span>
           <span><kbd className="px-1.5 py-0.5 rounded-xs bg-[var(--surface-canvas)] border border-[var(--border-hairline)] font-mono text-[var(--ink-primary)]">[O]</kbd> Joints</span>
+          <span>·</span>
+          <span><kbd className="px-1.5 py-0.5 rounded-xs bg-[var(--surface-canvas)] border border-[var(--border-hairline)] font-mono text-cyan-300">[E]</kbd> Foot / Drive</span>
         </div>
 
         <div className="hidden lg:flex items-center gap-2 text-[10px] font-mono text-[var(--ink-muted)] whitespace-nowrap shrink-0">

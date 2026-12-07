@@ -8,7 +8,9 @@ import { damp3 } from 'maath/easing';
 import { BallCollider, RigidBody } from '@react-three/rapier';
 import { useButtonStore, useJoystickStore } from '@pinkaphant/ecctrl/input';
 import type { EcctrlVehicleHandle, VehicleInput } from '@pinkaphant/ecctrl/vehicle';
-import type { EcctrlUserDataType } from '@pinkaphant/ecctrl';
+import { Ecctrl, type EcctrlHandle, type EcctrlUserDataType } from '@pinkaphant/ecctrl';
+import { computed, signal } from '@preact/signals-core';
+import { Container, Text, withOpacity } from '@react-three/uikit';
 import {
   PhysicsWorld,
   closedTargetForLimits,
@@ -78,9 +80,143 @@ export interface TestPadSceneLayerProps {
 type FiredSlug = { id: number; pos: [number, number, number]; vel: [number, number, number] };
 const camPrev = new THREE.Vector3(), camNext = new THREE.Vector3(), camOffset = new THREE.Vector3();
 const slugAim = new THREE.Vector3(), slugFrom = new THREE.Vector3(), chassisQuat = new THREE.Quaternion();
+const doorHandleWorld = new THREE.Vector3(), footPromptTarget = new THREE.Vector3(), footCamTarget = new THREE.Vector3();
+const footOutwardDir = new THREE.Vector3();
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const slugPool = 6, slugSpeed = 65;
+const DOOR_ENTER_MAX_DIST = 2.8;
+const FOOT_CAPSULE_HALF_HEIGHT = 0.36;
+const FOOT_CAPSULE_RADIUS = 0.24;
+const FOOT_FLOAT_HEIGHT = 0.28;
 const slugUserData = { ecctrl: { excludeVehicleRay: true } } satisfies EcctrlUserDataType;
+const footUserData = { ecctrl: { excludeVehicleRay: true } } satisfies EcctrlUserDataType;
+
+const footPromptVisibleSignal = signal(false);
+const footPromptTextSignal = signal('[E] Enter Vehicle');
+const footPromptDisplaySignal = computed<'flex' | 'none'>(() =>
+  footPromptVisibleSignal.value ? 'flex' : 'none',
+);
+
+function getDriverDoorWorldPos(
+  scene: THREE.Object3D,
+  vehicle: EcctrlVehicleHandle,
+  hullHalfWidthM: number,
+  out: THREE.Vector3,
+): THREE.Vector3 {
+  const handle = scene.getObjectByName('IK_DoorHandle_FL');
+  if (handle) {
+    handle.updateWorldMatrix(true, false);
+    return handle.getWorldPosition(out);
+  }
+  return out
+    .copy(vehicle.currPos)
+    .addScaledVector(vehicle.bodyXAxis, hullHalfWidthM + 0.95)
+    .addScaledVector(vehicle.upAxis, 0.5);
+}
+
+function FootPromptUikit({
+  scene,
+  vehicleRef,
+  halfWidth,
+}: {
+  scene: THREE.Object3D;
+  vehicleRef: React.RefObject<EcctrlVehicleHandle | null>;
+  halfWidth: number;
+}) {
+  const groupRef = useRef<THREE.Group>(null);
+  useFrame(({ camera }, rawDt) => {
+    const g = groupRef.current;
+    const v = vehicleRef.current;
+    if (!g || !v) return;
+    if (!footPromptVisibleSignal.value) {
+      g.visible = false;
+      return;
+    }
+    g.visible = true;
+    getDriverDoorWorldPos(scene, v, halfWidth, footPromptTarget);
+    footPromptTarget.y += 0.48;
+    if (g.position.lengthSq() === 0) g.position.copy(footPromptTarget);
+    else damp3(g.position, footPromptTarget, 0.08, Math.min(rawDt, 0.05));
+    g.quaternion.copy(camera.quaternion);
+  });
+  return (
+    <group ref={groupRef} visible={false}>
+      <Container
+        display={footPromptDisplaySignal}
+        pixelSize={0.0042}
+        flexDirection="row"
+        paddingX={12}
+        paddingY={6}
+        borderRadius={6}
+        borderWidth={1}
+        borderColor={withOpacity('#22d3ee', 0.72)}
+        backgroundColor={withOpacity('#080e1a', 0.88)}
+      >
+        <Text fontSize={16} fontWeight="semi-bold" color="#e2f7ff">
+          {footPromptTextSignal}
+        </Text>
+      </Container>
+    </group>
+  );
+}
+
+function PilotBody({ ecctrlRef }: { ecctrlRef: React.RefObject<EcctrlHandle | null> }) {
+  const legLRef = useRef<THREE.Mesh>(null);
+  const legRRef = useRef<THREE.Mesh>(null);
+  const armLRef = useRef<THREE.Mesh>(null);
+  const armRRef = useRef<THREE.Mesh>(null);
+  const phaseRef = useRef(0);
+
+  useFrame((_, rawDt) => {
+    const dt = Math.min(rawDt, 0.05);
+    const spd = ecctrlRef.current?.moveSpeed ?? 0;
+    const moving = spd > 0.15;
+    if (moving) phaseRef.current += dt * (4.5 + spd * 1.4);
+    else phaseRef.current = 0;
+    const swing = moving ? Math.sin(phaseRef.current) * Math.min(0.65, spd * 0.14) : 0;
+    if (legLRef.current) legLRef.current.rotation.x = swing;
+    if (legRRef.current) legRRef.current.rotation.x = -swing;
+    if (armLRef.current) armLRef.current.rotation.x = -swing * 0.8;
+    if (armRRef.current) armRRef.current.rotation.x = swing * 0.8;
+  });
+
+  return (
+    <group position={[0, -0.05, 0]}>
+      {/* Torso */}
+      <mesh position={[0, 0.06, 0]} castShadow>
+        <boxGeometry args={[0.34, 0.46, 0.2]} />
+        <meshStandardMaterial color="#1e293b" roughness={0.55} metalness={0.25} />
+      </mesh>
+      {/* Helmet + visor */}
+      <mesh position={[0, 0.42, 0]} castShadow>
+        <sphereGeometry args={[0.15, 16, 12]} />
+        <meshStandardMaterial color="#e2e8f0" roughness={0.25} metalness={0.4} />
+      </mesh>
+      <mesh position={[0, 0.42, 0.09]}>
+        <boxGeometry args={[0.2, 0.09, 0.12]} />
+        <meshStandardMaterial color="#0891b2" emissive="#06b6d4" emissiveIntensity={0.45} roughness={0.15} metalness={0.8} />
+      </mesh>
+      {/* Arms */}
+      <mesh ref={armLRef} position={[-0.23, 0.06, 0]} castShadow>
+        <boxGeometry args={[0.1, 0.4, 0.1]} />
+        <meshStandardMaterial color="#334155" roughness={0.6} />
+      </mesh>
+      <mesh ref={armRRef} position={[0.23, 0.06, 0]} castShadow>
+        <boxGeometry args={[0.1, 0.4, 0.1]} />
+        <meshStandardMaterial color="#334155" roughness={0.6} />
+      </mesh>
+      {/* Legs */}
+      <mesh ref={legLRef} position={[-0.09, -0.34, 0]} castShadow>
+        <boxGeometry args={[0.12, 0.42, 0.12]} />
+        <meshStandardMaterial color="#0f172a" roughness={0.7} />
+      </mesh>
+      <mesh ref={legRRef} position={[0.09, -0.34, 0]} castShadow>
+        <boxGeometry args={[0.12, 0.42, 0.12]} />
+        <meshStandardMaterial color="#0f172a" roughness={0.7} />
+      </mesh>
+    </group>
+  );
+}
 
 function setRolePrefixOpen(j: KhrVehicleJointsHandle, rolePrefix: string, open: boolean): void {
   for (const name of j.jointNames) {
@@ -155,17 +291,19 @@ function TestPadSim({
   const isWheeledCar = bundle.wheels.length > 0;
   const hasThrusters = bundle.propellers.length > 0;
 
-  const { cameraSpan, hullHalfHeightM } = useMemo(() => {
+  const { cameraSpan, hullHalfHeightM, hullHalfWidthM } = useMemo(() => {
     if (!nativeBundle) {
       return {
         cameraSpan: Math.max(...rig.chassisBoxSize, 5),
         hullHalfHeightM: Math.max(0.32, rig.chassisBoxSize[1] * 0.5),
+        hullHalfWidthM: Math.max(0.65, rig.chassisBoxSize[0] * 0.5),
       };
     }
     const sz = new THREE.Box3().setFromObject(bundle.scene).getSize(new THREE.Vector3());
     return {
       cameraSpan: Math.max(sz.x, sz.y, sz.z, 5),
       hullHalfHeightM: Math.max(0.32, sz.y * 0.5),
+      hullHalfWidthM: Math.max(0.65, sz.x * 0.5),
     };
   }, [nativeBundle, bundle.scene, rig.chassisBoxSize]);
 
@@ -173,6 +311,12 @@ function TestPadSim({
   const [, getKeys] = useKeyboardControls<TestPadControl>();
   const vehicle = useRef<EcctrlVehicleHandle>(null);
   const joints = useRef<KhrVehicleJointsHandle>(null);
+  const ecctrlRef = useRef<EcctrlHandle>(null);
+  const [controlMode, setControlMode] = useState<'drive' | 'foot'>('drive');
+  const [footSpawn, setFootSpawn] = useState<[number, number, number]>([0, 2, 0]);
+  const nearDoorRef = useRef(false);
+  const autoCloseTimerRef = useRef<number | null>(null);
+  const footKeysRef = useRef({ run: false, jump: false });
   const doorsApplied = useRef(false);
   const windowsApplied = useRef(false);
   const actuationInitialized = useRef(false);
@@ -229,6 +373,87 @@ function TestPadSim({
 
   useEffect(syncActuation, [doorsOpen, windowsOpen]);
 
+  useEffect(() => {
+    return () => {
+      footPromptVisibleSignal.value = false;
+      if (autoCloseTimerRef.current !== null) {
+        window.clearTimeout(autoCloseTimerRef.current);
+        autoCloseTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const isEditable = (target: EventTarget | null) =>
+      target instanceof HTMLElement &&
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') footKeysRef.current.run = true;
+      if (e.code === 'Space') footKeysRef.current.jump = true;
+      if (e.code !== 'KeyE' || e.repeat || isEditable(e.target)) return;
+
+      const v = vehicle.current;
+      const j = joints.current;
+      if (!v) return;
+
+      if (controlMode === 'drive') {
+        if (autoCloseTimerRef.current !== null) {
+          window.clearTimeout(autoCloseTimerRef.current);
+          autoCloseTimerRef.current = null;
+        }
+        if (j) setRolePrefixOpen(j, 'door_fl', true);
+        getDriverDoorWorldPos(bundle.scene, v, hullHalfWidthM, doorHandleWorld);
+        footOutwardDir.subVectors(doorHandleWorld, v.currPos).setY(0);
+        if (footOutwardDir.lengthSq() > 1e-4) footOutwardDir.normalize();
+        else footOutwardDir.copy(v.bodyXAxis).setY(0).normalize();
+        doorHandleWorld.addScaledVector(footOutwardDir, 0.6);
+        const spawnY = Math.max(
+          doorHandleWorld.y,
+          v.currPos.y - hullHalfHeightM + FOOT_CAPSULE_HALF_HEIGHT + FOOT_FLOAT_HEIGHT + 0.25,
+        );
+        setFootSpawn([doorHandleWorld.x, spawnY, doorHandleWorld.z]);
+        footPromptVisibleSignal.value = false;
+        setControlMode('foot');
+        return;
+      }
+
+      const ec = ecctrlRef.current;
+      if (!ec) return;
+      getDriverDoorWorldPos(bundle.scene, v, hullHalfWidthM, doorHandleWorld);
+      const canEnter = nearDoorRef.current || ec.currPos.distanceTo(doorHandleWorld) <= DOOR_ENTER_MAX_DIST;
+      if (!canEnter) return;
+
+      ec.resetMovement();
+      nearDoorRef.current = false;
+      footPromptVisibleSignal.value = false;
+      setControlMode('drive');
+
+      if (j) {
+        setRolePrefixOpen(j, 'door_fl', true);
+        if (autoCloseTimerRef.current !== null) window.clearTimeout(autoCloseTimerRef.current);
+        autoCloseTimerRef.current = window.setTimeout(() => {
+          autoCloseTimerRef.current = null;
+          if (joints.current && !doorsApplied.current) {
+            setRolePrefixOpen(joints.current, 'door_fl', false);
+          }
+        }, 650);
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') footKeysRef.current.run = false;
+      if (e.code === 'Space') footKeysRef.current.jump = false;
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [controlMode, bundle.scene, hullHalfWidthM, hullHalfHeightM]);
+
   useFrame((_, rawDt) => {
     const dt = Math.min(rawDt, 0.05);
     const v = vehicle.current, j = joints.current;
@@ -268,27 +493,55 @@ function TestPadSim({
     const keyState = getKeys();
     const stick = useJoystickStore.getState().joysticks.default ?? ZERO_STICK;
     const buttons = useButtonStore.getState().buttons as Partial<Record<TestPadButton, boolean>>;
-    v.setMovement(
-      buildTestPadMovement(
-        keyState,
-        stick,
-        buttons,
-        isWheeledCar,
-        hasThrusters,
-        submergedRef.current,
-        joyScratchRef.current,
-        movementScratchRef.current,
-      ),
-    );
+    const ec = ecctrlRef.current;
+
+    if (controlMode === 'foot') {
+      v.resetMovement();
+      getDriverDoorWorldPos(bundle.scene, v, hullHalfWidthM, doorHandleWorld);
+      const near = ec ? ec.currPos.distanceTo(doorHandleWorld) <= DOOR_ENTER_MAX_DIST : false;
+      nearDoorRef.current = near;
+      footPromptVisibleSignal.value = near;
+      if (ec) {
+        ec.setMovement({
+          forward: keyState.forward,
+          backward: keyState.backward,
+          leftward: keyState.leftward,
+          rightward: keyState.rightward,
+          joystick: stick,
+          run: footKeysRef.current.run || Boolean(buttons.boost),
+          jump: footKeysRef.current.jump,
+        });
+        footCamTarget.copy(ec.currPos);
+        footCamTarget.y += 0.45;
+      } else {
+        footCamTarget.copy(v.currPos);
+      }
+    } else {
+      nearDoorRef.current = false;
+      footPromptVisibleSignal.value = false;
+      v.setMovement(
+        buildTestPadMovement(
+          keyState,
+          stick,
+          buttons,
+          isWheeledCar,
+          hasThrusters,
+          submergedRef.current,
+          joyScratchRef.current,
+          movementScratchRef.current,
+        ),
+      );
+      footCamTarget.copy(v.currPos);
+    }
 
     if (!follow.current) {
       const dist = cameraSpan * 1.12 + 3;
-      follow.current = new THREE.Vector3(v.currPos.x, v.currPos.y, v.currPos.z);
+      follow.current = new THREE.Vector3(footCamTarget.x, footCamTarget.y, footCamTarget.z);
       camOffset.set(-dist * 0.26, dist * 0.38, -dist * 1.05).applyAxisAngle(Y_AXIS, spawn.yaw);
       camera.position.copy(follow.current).add(camOffset);
     }
     camPrev.copy(follow.current);
-    damp3(follow.current, camNext.copy(v.currPos), 0.1, rawDt);
+    damp3(follow.current, camNext.copy(footCamTarget), 0.1, rawDt);
     camera.position.add(camPrev.subVectors(follow.current, camPrev));
     const orbit = controls as OrbitControlsImpl | null;
     if (orbit) {
@@ -305,7 +558,13 @@ function TestPadSim({
       for (const p of v.propellersInfo.values()) thrustN += (p.current.maxThrust ?? 0) * p.current.finalThrottle;
       const intact = j.jointNames.filter((n) => !j.getJointRuntime(n)?.detached).length;
       const wetTag = submergedRef.current > 0.03 ? ` · WET ${Math.round(submergedRef.current * 100)}%` : '';
-      hud.textContent = `${spd.toFixed(1)} m/s · ${bundle.wheels.length ? `${Math.round(v.engineRPM)} RPM G${v.gearIndex + 1} · ` : ''}${(thrustN / 1000).toFixed(1)} kN · ${intact}/${j.jointNames.length} joints${wetTag}`;
+      if (controlMode === 'foot') {
+        const footSpd = ec?.moveSpeed ?? 0;
+        const groundTag = ec ? (ec.isOnGround ? ' · GND' : ' · AIR') : '';
+        hud.textContent = `ON FOOT · ${footSpd.toFixed(1)} m/s${groundTag} · ${intact}/${j.jointNames.length} joints${wetTag}`;
+      } else {
+        hud.textContent = `${spd.toFixed(1)} m/s · ${bundle.wheels.length ? `${Math.round(v.engineRPM)} RPM G${v.gearIndex + 1} · ` : ''}${(thrustN / 1000).toFixed(1)} kN · ${intact}/${j.jointNames.length} joints${wetTag}`;
+      }
     }
   });
 
@@ -327,7 +586,7 @@ function TestPadSim({
           onPointerOver={(e) => { hoveredPartRef.current = e.object.name || null; }}
           onPointerOut={() => { hoveredPartRef.current = null; }}
         >
-          {driver && <SeatedDriver body={driver} vehicle={bundle.scene} />}
+          {driver && controlMode === 'drive' && <SeatedDriver body={driver} vehicle={bundle.scene} />}
           <KolmoStyle root={bundle.scene} enabled={kolmoStyle} />
           <KhrVehicle
             ref={vehicle}
@@ -347,6 +606,30 @@ function TestPadSim({
           />
         </group>
       </Bvh>
+      <FootPromptUikit scene={bundle.scene} vehicleRef={vehicle} halfWidth={hullHalfWidthM} />
+      {controlMode === 'foot' && (
+        <Ecctrl
+          ref={ecctrlRef}
+          position={footSpawn}
+          capsuleHalfHeight={FOOT_CAPSULE_HALF_HEIGHT}
+          capsuleRadius={FOOT_CAPSULE_RADIUS}
+          floatHeight={FOOT_FLOAT_HEIGHT}
+          density={150}
+          springK={5000}
+          dampingC={650}
+          autoBalanceSpringK={40}
+          autoBalanceDampingC={2.5}
+          autoBalanceSpringOnY={6}
+          autoBalanceDampingOnY={0.6}
+          maxWalkVel={3.2}
+          maxRunVel={6.8}
+          jumpVel={5.5}
+          enableToggleRun={false}
+          userData={footUserData}
+        >
+          <PilotBody ecctrlRef={ecctrlRef} />
+        </Ecctrl>
+      )}
       {firedSlugs.map((s) => (
         <RigidBody key={s.id} type="dynamic" colliders={false} ccd position={s.pos} linearVelocity={s.vel} userData={slugUserData}>
           <BallCollider args={[0.22]} mass={95} restitution={0.45} friction={0.4} />
