@@ -89,10 +89,6 @@ export function patchLiveHullShape(patch: Partial<HullShapeSpec>, markDirty = tr
   return patchLiveLoadout({ hullShape: merged }, markDirty);
 }
 
-export function setLiveHullLod(lod: 1 | 2 | 3 | 4): VehicleLoadout {
-  return patchLiveLoadout({ hullLod: lod }, true);
-}
-
 export function setJointScrubTarget(jointName: string, normalized: number): void {
   const clamped = THREE.MathUtils.clamp(normalized, 0, 1);
   perJointTargetMapRef.current.set(jointName, clamped);
@@ -202,6 +198,11 @@ function syncMaterialInPlace(curMat: THREE.Material, nextMat: THREE.Material): v
     curMat.color.copy(nextMat.color);
     curMat.roughness = nextMat.roughness;
     curMat.metalness = nextMat.metalness;
+    if (curMat.map !== nextMat.map || curMat.roughnessMap !== nextMat.roughnessMap) {
+      curMat.map = nextMat.map;
+      curMat.roughnessMap = nextMat.roughnessMap;
+      curMat.needsUpdate = true;
+    }
     curMat.emissive.copy(nextMat.emissive);
     curMat.emissiveIntensity = nextMat.emissiveIntensity;
     curMat.side = nextMat.side;

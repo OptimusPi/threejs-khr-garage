@@ -4,11 +4,13 @@ import type { ExportForwardAxis, GarageMode, GlbValidationReport } from '../engi
 
 interface GarageHeaderProps {
   mode: GarageMode;
+  flatShading?: boolean;
   kolmoStyle?: boolean;
   forwardAxis: ExportForwardAxis;
   exporting?: boolean;
   lastValidation: GlbValidationReport | null;
   onSetMode: (m: GarageMode) => void;
+  onToggleFlatShading?: () => void;
   onToggleKolmoStyle?: () => void;
   onSetForwardAxis: (axis: ExportForwardAxis) => void;
   onShareUrl?: () => void;
@@ -18,8 +20,8 @@ interface GarageHeaderProps {
 }
 
 export const GarageHeader: React.FC<GarageHeaderProps> = ({
-  mode, kolmoStyle = false, forwardAxis, exporting = false, lastValidation,
-  onSetMode, onToggleKolmoStyle, onSetForwardAxis, onShareUrl, onSaveProject, onLoadProject, onExportGlb,
+  mode, flatShading = true, kolmoStyle = false, forwardAxis, exporting = false, lastValidation,
+  onSetMode, onToggleFlatShading, onToggleKolmoStyle, onSetForwardAxis, onShareUrl, onSaveProject, onLoadProject, onExportGlb,
 }) => (
   <header className="min-h-9 shrink-0 flex items-center justify-between gap-2 py-1 pt-[max(0.25rem,env(safe-area-inset-top))] pl-[max(0.625rem,env(safe-area-inset-left))] pr-[max(0.625rem,env(safe-area-inset-right))] bg-[var(--surface-canvas)] border-b border-[var(--border-hairline)] z-30 overflow-x-auto no-scrollbar">
     <div className="flex items-center gap-2 shrink-0">
@@ -57,6 +59,36 @@ export const GarageHeader: React.FC<GarageHeaderProps> = ({
     </div>
 
     <div className="flex items-center gap-1.5 text-[11px] shrink-0">
+      {onToggleFlatShading && (
+        <button
+          type="button"
+          onClick={onToggleFlatShading}
+          className="touch-target inline-flex items-center gap-0.5 p-0.5 rounded-xs bg-[var(--surface-dock)] border border-[var(--border-hairline)] shrink-0 cursor-pointer hover:border-zinc-500"
+          title={flatShading ? 'Flat faceted shading (click for smooth creased)' : 'Smooth creased shading (click for flat faceted)'}
+          aria-label="Toggle flat vs smooth shading"
+        >
+          <span
+            className={`inline-flex items-center justify-center w-5 h-4 rounded-xs transition-colors ${
+              flatShading ? 'bg-[var(--accent-signal)] text-zinc-950' : 'text-[var(--ink-muted)]'
+            }`}
+          >
+            {/* Faceted polyline icon */}
+            <svg viewBox="0 0 16 12" className="w-3.5 h-3" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="miter">
+              <polyline points="1,10 5,3 11,3 15,10" />
+            </svg>
+          </span>
+          <span
+            className={`inline-flex items-center justify-center w-5 h-4 rounded-xs transition-colors ${
+              !flatShading ? 'bg-[var(--accent-gizmo)] text-zinc-950' : 'text-[var(--ink-muted)]'
+            }`}
+          >
+            {/* Smooth curve icon */}
+            <svg viewBox="0 0 16 12" className="w-3.5 h-3" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
+              <path d="M1,10 C3,2 13,2 15,10" />
+            </svg>
+          </span>
+        </button>
+      )}
       {lastValidation && (
         <span
           className={`px-1.5 py-0.5 rounded-xs font-mono text-[10px] whitespace-nowrap shrink-0 border ${

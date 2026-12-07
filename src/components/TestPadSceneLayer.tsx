@@ -9,7 +9,16 @@ import { BallCollider, RigidBody } from '@react-three/rapier';
 import { useButtonStore, useJoystickStore } from '@pinkaphant/ecctrl/input';
 import type { EcctrlVehicleHandle, VehicleInput } from '@pinkaphant/ecctrl/vehicle';
 import type { EcctrlUserDataType } from '@pinkaphant/ecctrl';
-import { PhysicsWorld, cloneKhrBundle, disposeKhrBundle, type KhrAssetBundle } from '@khr3/core';
+import {
+  closedTargetForLimits,
+  cloneKhrBundle,
+  disposeKhrBundle,
+  isJointOpen,
+  openTargetForLimits,
+  type JointRuntime,
+  type KhrAssetBundle,
+} from '@khr3/core';
+import { PhysicsWorld } from '@khr3/core/react';
 import { KhrVehicle, type KhrVehicleJointsHandle } from '@khr3/core/vehicle';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 import type { BuiltVehicleRig } from '../engine/vehicleBuilder';
@@ -73,6 +82,27 @@ const slugAim = new THREE.Vector3(), slugFrom = new THREE.Vector3(), chassisQuat
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const slugPool = 6, slugSpeed = 65;
 const slugUserData = { ecctrl: { excludeVehicleRay: true } } satisfies EcctrlUserDataType;
+
+function toggleJointRuntime(rt: JointRuntime | null | undefined): void {
+  if (!rt || rt.detached || !rt.limits || !rt.drive || rt.drive.stiffness === undefined) return;
+  const target = isJointOpen(rt) ? closedTargetForLimits(rt.limits) : openTargetForLimits(rt.limits);
+  rt.applyTarget(target);
+}
+
+function setRolePrefixOpen(j: KhrVehicleJointsHandle, rolePrefix: string, open: boolean): void {
+  for (const name of j.jointNames) {
+    const rt = j.getJointRuntime(name);
+    if (!rt || rt.detached || !rt.limits || !rt.drive || rt.drive.stiffness === undefined) continue;
+    if (!rt.role?.startsWith(rolePrefix)) continue;
+    if (isJointOpen(rt) !== open) {
+      rt.applyTarget(open ? openTargetForLimits(rt.limits) : closedTargetForLimits(rt.limits));
+    }
+  }
+}
+
+function toggleHitObjectJoint(j: KhrVehicleJointsHandle, hit: THREE.Object3D | null): void {
+  toggleJointRuntime(j.resolveHitJoint(hit));
+}
 
 function TestPadSim({
   driver, rig,
@@ -194,11 +224,13 @@ function TestPadSim({
     if (!j) return;
     if (doorsApplied.current !== doorsOpen) {
       doorsApplied.current = doorsOpen;
-      for (const role of ['door_fl', 'door_fr', 'door_rl', 'door_rr', 'hood', 'trunk', 'tailgate', 'moonroof']) j.toggleRolePrefix(role);
+      for (const role of ['door_fl', 'door_fr', 'door_rl', 'door_rr', 'hood', 'trunk', 'tailgate', 'moonroof']) {
+        setRolePrefixOpen(j, role, doorsOpen);
+      }
     }
     if (windowsApplied.current !== windowsOpen) {
       windowsApplied.current = windowsOpen;
-      j.toggleRolePrefix('glass');
+      setRolePrefixOpen(j, 'glass', windowsOpen);
     }
   };
 
@@ -295,7 +327,10 @@ function TestPadSim({
       )}
       <Bvh firstHitOnly>
         <group
-          onClick={(e) => { e.stopPropagation(); joints.current?.toggleHitObject(e.object); }}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (joints.current) toggleHitObjectJoint(joints.current, e.object);
+          }}
           onPointerOver={(e) => { hoveredPartRef.current = e.object.name || null; }}
           onPointerOut={() => { hoveredPartRef.current = null; }}
         >

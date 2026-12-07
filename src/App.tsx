@@ -827,7 +827,7 @@ export default function App() {
       onDragLeave={() => { dragDepthRef.current = Math.max(0, dragDepthRef.current - 1); if (dragDepthRef.current === 0) setDragOver(false); }}
       onDrop={(e) => { e.preventDefault(); dragDepthRef.current = 0; setDragOver(false); const f = e.dataTransfer.files?.[0]; if (f) handleUploadFile(f, mode === 'trace' ? 'trace' : mode === 'test' ? 'test' : 'paint'); }}
     >
-      <GarageHeader mode={mode} kolmoStyle={kolmoStyle} forwardAxis={forwardAxis} exporting={exporting} lastValidation={lastValidation} onSetMode={(m) => { setMode(m); if (m === 'trace' && !trace.guide) trace.useProceduralAsGuide(); }} onToggleKolmoStyle={() => setKolmoStyle((v) => !v)} onSetForwardAxis={setForwardAxis} onShareUrl={handleShareEntryUrl} onSaveProject={handleSaveProject} onLoadProject={handleLoadProject} onExportGlb={handleExportGlb} />
+      <GarageHeader mode={mode} flatShading={groundLoadout.flatShading ?? true} kolmoStyle={kolmoStyle} forwardAxis={forwardAxis} exporting={exporting} lastValidation={lastValidation} onSetMode={(m) => { setMode(m); if (m === 'trace' && !trace.guide) trace.useProceduralAsGuide(); }} onToggleFlatShading={() => updateLoadoutExternal((p) => ({ ...p, flatShading: !(p.flatShading ?? true) }))} onToggleKolmoStyle={() => setKolmoStyle((v) => !v)} onSetForwardAxis={setForwardAxis} onShareUrl={handleShareEntryUrl} onSaveProject={handleSaveProject} onLoadProject={handleLoadProject} onExportGlb={handleExportGlb} />
 
       <div className="relative flex-1 min-h-0 flex">
         {statusMessage && (

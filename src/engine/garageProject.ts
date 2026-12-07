@@ -154,9 +154,7 @@ export function sanitizeLoadout(raw: unknown): VehicleLoadout {
       : DEFAULT_LOADOUT.thrusterThrustN,
     seatStyle,
     mirrorStyle,
-    hullLod: isFiniteNum(obj.hullLod)
-      ? (clamp(Math.round(obj.hullLod), 1, 4) as 1 | 2 | 3 | 4)
-      : (DEFAULT_LOADOUT.hullLod ?? 1),
+    flatShading: typeof obj.flatShading === 'boolean' ? obj.flatShading : (DEFAULT_LOADOUT.flatShading ?? true),
     ...(obj.hullShape && typeof obj.hullShape === 'object'
       ? {
           hullShape: Object.fromEntries(

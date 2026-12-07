@@ -50,7 +50,7 @@ export function disposeObjectTree(obj: THREE.Object3D | null): void {
     }
   });
   textures.forEach((texture) => {
-    if (texture.userData?.sharedWheelCache === true) return;
+    if (texture.userData?.sharedWheelCache === true || texture.userData?.sharedCadCache === true) return;
     texture.dispose();
   });
   materials.forEach((material) => material.dispose());

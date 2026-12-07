@@ -23,7 +23,6 @@ import {
   patchLiveHullShape,
   patchLiveLoadout,
   scheduleCommitLiveLoadout,
-  setLiveHullLod,
 } from '../engine/garageLiveState';
 import {
   CAR_RECIPE_PRESETS,
@@ -120,8 +119,6 @@ const HULL_CURVE_SLIDERS: readonly HullCurveSliderDef[] = [
   { key: 'flareOutM', label: 'Arch Flare', min: HULL_SHAPE_RANGES.flareOutM[0], max: HULL_SHAPE_RANGES.flareOutM[1], step: 0.005, decimals: 3 },
 ];
 
-const LOD_LEVELS = [1, 2, 3, 4] as const;
-
 interface LiveRangeSliderProps {
   label: string;
   min: number;
@@ -214,7 +211,7 @@ export const GarageBuildDock: React.FC<GarageBuildDockProps> = ({
     return effect(() => {
       const m = liveMassKgSignal.value;
       if (massSpanRef.current && m > 0) {
-        massSpanRef.current.textContent = `${m}kg`;
+        massSpanRef.current.textContent = `${m.toFixed(1)}kg`;
       }
     });
   }, []);
@@ -375,7 +372,7 @@ export const GarageBuildDock: React.FC<GarageBuildDockProps> = ({
             </>
           )}
 
-          <span ref={massSpanRef} className="whitespace-nowrap text-[10px] min-w-[3.4rem] text-right tabular-nums">{rig.mass.totalMassKg}kg</span>
+          <span ref={massSpanRef} className="whitespace-nowrap text-[10px] min-w-[3.4rem] text-right tabular-nums">{rig.mass.totalMassKg.toFixed(1)}kg</span>
           <button type="button" onClick={onToggleDock} className="touch-target inline-flex items-center justify-center p-0.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer" title="Collapse/expand dock [H]">
             {dockCollapsed ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>
@@ -478,27 +475,6 @@ export const GarageBuildDock: React.FC<GarageBuildDockProps> = ({
 
           {drawer === 'body' && (
             <div className="flex items-center gap-3 w-full min-w-max">
-              <div className="flex items-center gap-1 shrink-0" title="Indexed Hull Subdivision LOD">
-                <span className="text-[var(--ink-muted)] whitespace-nowrap mr-0.5">LOD</span>
-                {LOD_LEVELS.map((lod) => (
-                  <button
-                    key={lod}
-                    type="button"
-                    onClick={() => {
-                      setLiveHullLod(lod);
-                      flushCommitLiveLoadout();
-                    }}
-                    className={`touch-target inline-flex items-center justify-center px-1.5 py-0.5 rounded-xs border whitespace-nowrap shrink-0 cursor-pointer font-mono ${
-                      (loadout.hullLod ?? 1) === lod
-                        ? 'bg-[var(--accent-gizmo)] text-zinc-950 border-cyan-300 font-semibold'
-                        : 'bg-[var(--surface-control)] border-[var(--border-hairline)] text-[var(--ink-primary)] hover:border-zinc-500'
-                    }`}
-                  >
-                    {`L${lod}`}
-                  </button>
-                ))}
-              </div>
-              <div className="w-px h-4 bg-[var(--border-hairline)] shrink-0" />
               {HULL_CURVE_SLIDERS.map((sdef) => (
                 <LiveRangeSlider
                   key={sdef.key}

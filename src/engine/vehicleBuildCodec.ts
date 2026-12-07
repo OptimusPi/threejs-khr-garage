@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { CarConfigType } from '@pinkaphant/ecctrl/vehicle';
+import { getBayerGrimeTextures } from './cad/cadMaterials';
 import {
   buildProceduralVehicle,
   type BuiltVehicleRig,
@@ -232,7 +233,10 @@ export function hydrateBuiltVehicleRig(payload: SerializedBuiltVehicleRig): Buil
     return geo;
   });
 
+  const bayer = getBayerGrimeTextures();
+  const NO_GRIME_MATS = new Set(['Mat_Glass', 'Mat_MirrorPlane', 'Mat_Headlight', 'Mat_AmberSignal', 'Mat_Taillight', 'Mat_ChmslRed']);
   const hydratedMats = payload.materials.map((sm) => {
+    const useGrime = !sm.transparent && !NO_GRIME_MATS.has(sm.name);
     if (sm.kind === 'physical') {
       return new THREE.MeshPhysicalMaterial({
         name: sm.name,
@@ -248,6 +252,7 @@ export function hydrateBuiltVehicleRig(payload: SerializedBuiltVehicleRig): Buil
         flatShading: sm.flatShading,
         side: sm.side,
         vertexColors: sm.vertexColors,
+        ...(useGrime ? { roughnessMap: bayer.roughnessMap, map: bayer.grimeMap } : {}),
       });
     }
     return new THREE.MeshStandardMaterial({
@@ -262,6 +267,7 @@ export function hydrateBuiltVehicleRig(payload: SerializedBuiltVehicleRig): Buil
       flatShading: sm.flatShading,
       side: sm.side,
       vertexColors: sm.vertexColors,
+      ...(useGrime ? { roughnessMap: bayer.roughnessMap, map: bayer.grimeMap } : {}),
     });
   });
 

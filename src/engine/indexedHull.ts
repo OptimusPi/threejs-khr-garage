@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { computeUnitFaceNormal, computeUnitThicknessOffset } from './cadLoft';
+import { finalizeGeometry } from './cad/cadOps';
 import { resolveFrame, type MasterHullFrame, type MasterHullOptions } from './masterHull';
 import { DOOR_SHUT_LINE_M, computeTruckSlicePlanes, type HullBodyKind, type TruckSlicePlanes, type TruckSpec } from './truckSpec';
 import type { ArchetypeSpec, VehicleLoadout } from './vehicleSpecs';
@@ -93,14 +94,14 @@ export const HULL_SHAPE_RANGES: { readonly [K in keyof HullShapeSpec]: readonly 
 
 export const DEFAULT_HULL_SHAPE: HullShapeSpec = {
   archClearanceM: 0.02,
-  shoulderRadiusM: 0.05,
-  hoodCrownM: 0.025,
-  roofCrownM: 0.02,
+  shoulderRadiusM: 0.035,
+  hoodCrownM: 0,
+  roofCrownM: 0,
   characterLineY: 0.72,
-  characterLineDepthM: 0.008,
+  characterLineDepthM: 0,
   characterLineWidthM: 0.04,
-  flareOutM: 0.025,
-  flareRunM: 0.18,
+  flareOutM: 0.014,
+  flareRunM: 0.14,
 };
 
 export function resolveHullShape(over: Partial<HullShapeSpec> = {}): HullShapeSpec {
@@ -118,13 +119,10 @@ export interface IndexedHullOptions extends MasterHullOptions {
   shape?: Partial<HullShapeSpec>;
 }
 
-/** All tessellation density derives from one `lod` integer. */
-export function lodResolution(lod = 1) {
-  const l = THREE.MathUtils.clamp(Math.round(lod), 1, 4);
-  // Greenhouse band has 1 lower sill bar row + `NW` glass rows + 1 upper header bar row
-  // so every door and quarter window gets a full 4-sided painted frame at LOD 1..4.
-  const NW = l;
-  return { NS: 2 * l, NW, NG: NW + 2, NA1: l, NA2: 2 * l, maxStepM: 0.55 / l, archSegs: 6 * l };
+/** Fixed Kolmogorov tessellation density (no L1..L4 LOD clutter). */
+export function lodResolution(_lod = 1) {
+  const NW = 1;
+  return { NS: 2, NW, NG: NW + 2, NA1: 1, NA2: 2, maxStepM: 0.55, archSegs: 6 };
 }
 
 /** Face normals within this angle count as one direction when mitering offsets. */
@@ -136,6 +134,8 @@ const DENSE = 48;
 
 const clamp = THREE.MathUtils.clamp;
 const lerp = THREE.MathUtils.lerp;
+/** Exact 1 mm integer lattice quantizer (eliminates float drift while keeping SI meter output). */
+const qMm = (v: number): number => Math.round(v * 1000) / 1000;
 
 type P2 = [number, number];
 
@@ -309,26 +309,27 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
   const halfW = spec.widthM * 0.5;
   const shutHalf = spec.rearDoors && planes.zRearDoorRear !== undefined ? DOOR_SHUT_LINE_M * 0.5 : 0;
 
-  // ---- Profile functions (same design intent as masterHull) ----
-  const xNoseOut = Math.max(planes.xSeam + 0.04, halfW * (1 - clamp(spec.noseTaperRatio, 0, 0.35)));
-  const xTailOut = Math.max(planes.xSeam + 0.04, halfW * (1 - clamp(spec.tailTaperRatio, 0, 0.35)));
+  // ---- Profile functions (planar linear ramps + proportional hood/trunk seam taper) ----
+  const xNoseOut = Math.max(0.28, halfW * (1 - clamp(spec.noseTaperRatio, 0, 0.35)));
+  const xTailOut = Math.max(0.28, halfW * (1 - clamp(spec.tailTaperRatio, 0, 0.35)));
   const xBeltAt = (z: number): number => {
-    if (z >= planes.zCowl) return lerp(halfW, xNoseOut, easeIn(clamp((z - planes.zCowl) / (planes.zFront - planes.zCowl), 0, 1)));
-    if (z <= planes.zCabBack) return lerp(halfW, xTailOut, easeIn(clamp((planes.zCabBack - z) / (planes.zCabBack - planes.zRear), 0, 1)));
+    if (z >= planes.zCowl) return lerp(halfW, xNoseOut, clamp((z - planes.zCowl) / Math.max(0.05, planes.zFront - planes.zCowl), 0, 1));
+    if (z <= planes.zCabBack) return lerp(halfW, xTailOut, clamp((planes.zCabBack - z) / Math.max(0.05, planes.zCabBack - planes.zRear), 0, 1));
     return halfW;
   };
+  const xSeamAt = (z: number): number => planes.xSeam * (xBeltAt(z) / Math.max(0.2, halfW));
   const beltAt = (z: number): number => {
-    if (z >= planes.zCowl) return lerp(frame.beltY, frame.yNoseBelt, easeIn(clamp((z - planes.zCowl) / (planes.zFront - planes.zCowl), 0, 1)));
-    if (z <= planes.zCabBack) return lerp(frame.beltY, frame.yRearBelt, easeIn(clamp((planes.zCabBack - z) / (planes.zCabBack - frame.zRearTop), 0, 1)));
+    if (z >= planes.zCowl) return lerp(frame.beltY, frame.yNoseBelt, clamp((z - planes.zCowl) / Math.max(0.05, planes.zFront - planes.zCowl), 0, 1));
+    if (z <= planes.zCabBack) return lerp(frame.beltY, frame.yRearBelt, clamp((planes.zCabBack - z) / Math.max(0.05, planes.zCabBack - frame.zRearTop), 0, 1));
     return frame.beltY;
   };
   const xOutAt = (z: number, y: number): number => {
     const xb = xBeltAt(z);
     if (y <= frame.beltY) {
-      const tt = clamp((y - frame.ySill) / (beltAt(z) - frame.ySill), 0, 1);
-      return xb - spec.rockerTuckM * (1 - tt) * (1 - tt);
+      const tt = clamp((y - frame.ySill) / Math.max(0.05, beltAt(z) - frame.ySill), 0, 1);
+      return xb - spec.rockerTuckM * (1 - tt);
     }
-    const tt = clamp((y - frame.beltY) / (frame.roofY - frame.beltY), 0, 1);
+    const tt = clamp((y - frame.beltY) / Math.max(0.05, frame.roofY - frame.beltY), 0, 1);
     return xb + (frame.xRoofOut - halfW) * tt;
   };
   const arches = [
@@ -376,8 +377,13 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
 
   // ---- Stations: every seam plane & window-frame pillar is an exact grid line ----
   const frameW = 0.055;
+  const wsSpanZ = Math.max(0.08, planes.zCowl - frame.zRoofFront);
+  const ghFullH = Math.max(0.12, frame.roofY - frame.beltY);
+  // Place front door window corner along the slanted A-pillar where vertical opening clears frame bars,
+  // so the door window forms a clean automotive trapezoid parallel to the A-pillar (no solid red wedge).
+  const minAbarDropZ = Math.max(frameW, ((shape.shoulderRadiusM + 0.095) / ghFullH) * wsSpanZ);
   const zFrontWinRear = planes.zDoorRear + frameW;
-  const zFrontWinFront = planes.zCowl - frameW;
+  const zFrontWinFront = planes.zCowl - minAbarDropZ;
   const zRearWinFront = planes.zRearDoorRear !== undefined ? planes.zDoorRear - shutHalf - frameW : undefined;
   const zRearWinRear = planes.zRearDoorRear !== undefined ? planes.zRearDoorRear + frameW : undefined;
   const quarterAnchorZ = planes.zRearDoorRear ?? planes.zDoorRear;
@@ -429,8 +435,8 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
     const wallPoly = (y0: number, y1: number): P2[] =>
       Array.from({ length: DENSE + 1 }, (_, i) => { const y = lerp(y0, y1, i / DENSE); return [wallXAt(zs, y), y]; });
     const x0 = wallXAt(zs, yWallTop);
-    const xInner = x0 - rS; // shoulder ends here; crown spans xInner → 0
-    const xSeamEff = Math.min(planes.xSeam, xInner); // seam never lands on the shoulder arc
+    const xInner = Math.max(0.08, x0 - rS); // shoulder ends here; crown spans xInner → 0
+    const xSeamEff = Math.min(xSeamAt(zs), xInner); // seam tapers with nose/tail & stays inside shoulder
     const crownY = (x: number): number => yTop - crown * (x / xInner) * (x / xInner);
     const crownPoly = (xa: number, xb: number): P2[] =>
       Array.from({ length: DENSE + 1 }, (_, i) => { const x = lerp(xa, xb, i / DENSE); return [x, crownY(x)]; });
@@ -438,7 +444,10 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
       const th = (Math.PI * 0.5 * i) / DENSE;
       return [xInner + rS * Math.cos(th), yWallTop + rS * Math.sin(th)];
     });
-    const sideRows = resample(wallPoly(yBot, hasGreenhouse ? yBelt : yWallTop), NS);
+    // Keep lower side rows strictly on [yBot, min(yBelt, yWallTop)] across every station
+    // so horizontal panel rows meet at the exact same Y across fender↔door↔cab↔bed seams.
+    const ySideTop = Math.min(yBelt, yWallTop);
+    const sideRows = resample(wallPoly(yBot, ySideTop), NS);
     const greenRows: P2[] = hasGreenhouse
       ? (() => {
           const ghSpan = yWallTop - yBelt;
@@ -450,19 +459,20 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
           const headRow: P2 = [wallXAt(zs, yWallTop), yWallTop];
           return [sillRow, ...winRows, headRow];
         })()
-      : Array.from({ length: NG }, () => sideRows[NS]);
+      : Array.from({ length: NG }, () => [wallXAt(zs, yWallTop), yWallTop] as P2);
     const outerTop = xSeamEff < xInner ? [...arcPoly, ...crownPoly(xInner, xSeamEff).slice(1)] : arcPoly;
     const outerRows = resample(outerTop, NA1).slice(1);
     const innerRows = resample(crownPoly(xSeamEff, 0), NA2).slice(1);
     innerRows[innerRows.length - 1] = [0, yTop];
     for (const [x, y] of [...sideRows, ...greenRows, ...outerRows, ...innerRows]) {
-      half.push([x, y, isRearEnd ? rearZAt(y) : zs]);
+      half.push([qMm(x), qMm(y), qMm(isRearEnd ? rearZAt(y) : zs)]);
     }
 
     for (let side = 0; side < 2; side++) {
       const row: number[] = [];
       for (let r = 0; r < R; r++) {
-        if (!hasGreenhouse && r > NS && r <= NS + NG) { row.push(row[NS]); continue; }
+        if (!hasGreenhouse && r > NS && r < NS + NG) { row.push(row[NS]); continue; }
+        if (!hasGreenhouse && r === NS + NG && Math.abs(yWallTop - ySideTop) < 1e-4) { row.push(row[NS]); continue; }
         if (side === 1 && r === R - 1) { row.push(idx[0][s][r]); continue; }
         const [x, y, z] = half[r];
         row.push(positions.push([side === 0 ? x : -x, y, z]) - 1);
@@ -482,9 +492,13 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
   const tagFor = (zm: number, r: number, side: 0 | 1, station: number): HullPanelId | null => {
     const L = side === 0;
     const sideBand = r < NS;
-    const greenBand = r >= NS && r < NS + NG && greenhouseStations[station] && greenhouseStations[station + 1];
-    // Interior glass rows exclude the lower sill bar (`r === NS`) and upper header bar (`r === NS + NG - 1`).
-    const greenGlass = greenBand && r > NS && r < NS + NG - 1;
+    // Use `||` so the tapered front door wedge meeting `zCowl` (where `greenhouseStations[sCowl]` is false)
+    // stays classified as front door instead of falling through to yellow `'cab'`.
+    const greenBand = r >= NS && r < NS + NG && (greenhouseStations[station] || greenhouseStations[station + 1]);
+    // Interior glass rows exclude the lower sill bar (`r === NS`), upper header bar (`r === NS + NG - 1`),
+    // and any degenerate cowl/rear wedge where one end has collapsed greenhouse rows.
+    const greenFullQuad = greenBand && greenhouseStations[station] && greenhouseStations[station + 1];
+    const greenGlass = greenFullQuad && r > NS && r < NS + NG - 1;
     const outer = r < seamRow;
     if (zm > planes.zCowl) return outer ? (L ? 'fender_fl' : 'fender_fr') : 'hood';
     if (zm > planes.zCabBack) {
@@ -550,6 +564,8 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
     const c: [number, number, number] = [0, 0, 0];
     for (const v of ring) for (let k = 0; k < 3; k++) c[k] += positions[v][k] / ring.length;
     c[0] = 0;
+    c[1] = qMm(c[1]);
+    c[2] = qMm(c[2]);
     const ci = positions.push(c) - 1;
     for (let i = 0; i < ring.length; i++) {
       const a = ring[i], b = ring[(i + 1) % ring.length];
@@ -561,16 +577,22 @@ export function buildIndexedHull(spec: TruckSpec, options: IndexedHullOptions = 
   cap(0, bodyKind === 'minivan' || bodyKind === 'suv' ? 'liftgate' : 'tailgate', -1);
   cap(stations.length - 1, 'nose', 1);
 
-  // Connected wheelhouse & sill apron: extrude inward from the exact bottom edge (idx[side][s][0]) to xWellIn.
+  // Wheelhouse & sill apron: mates flush against the inner skin of the lower arch/sill edge (`|p[0]| - t`)
+  // with zero air gap above the tire and zero protrusion past the outer fender/bed wall.
   for (const side of [0, 1] as const) {
-    const xIn = side === 0 ? frame.xWellIn : -frame.xWellIn;
+    const sign = side === 0 ? 1 : -1;
+    const xIn = qMm(sign * frame.xWellIn);
+    const outerLip: number[] = [];
     const innerBot: number[] = [];
     for (let s = 0; s < stations.length; s++) {
       const p = positions[idx[side][s][0]];
-      innerBot.push(positions.push([xIn, p[1], p[2]]) - 1);
+      const flushInnerAbsX = Math.max(frame.xWellIn + 0.012, Math.abs(p[0]) - t);
+      const flushY = Math.min(beltAt(p[2]) - t * 1.25, p[1]);
+      outerLip.push(positions.push([qMm(sign * flushInnerAbsX), qMm(flushY), p[2]]) - 1);
+      innerBot.push(positions.push([xIn, qMm(flushY), p[2]]) - 1);
     }
     for (let s = 0; s + 1 < stations.length; s++) {
-      const a = idx[side][s][0], b = innerBot[s], c = innerBot[s + 1], d = idx[side][s + 1][0];
+      const a = outerLip[s], b = innerBot[s], c = innerBot[s + 1], d = outerLip[s + 1];
       if (side === 0) { pushTri(a, c, b, 'apron'); pushTri(a, d, c, 'apron'); }
       else { pushTri(a, b, c, 'apron'); pushTri(a, c, d, 'apron'); }
     }
@@ -629,7 +651,7 @@ export function buildPanelSolid(hull: IndexedHull, id: HullPanelId, thicknessM =
       const acc = panelNorms.get(g);
       const len = acc ? Math.hypot(acc[0], acc[1], acc[2]) : 0;
       const o: [number, number, number] = len > 1e-9 ? [acc![0] / len, acc![1] / len, acc![2] / len] : hull.offsets[g];
-      l = positions.push([p[0] + o[0] * thicknessM, p[1] + o[1] * thicknessM, p[2] + o[2] * thicknessM]) - 1;
+      l = positions.push([qMm(p[0] + o[0] * thicknessM), qMm(p[1] + o[1] * thicknessM), qMm(p[2] + o[2] * thicknessM)]) - 1;
       sourceIds.push(-1 - g);
       innerMap.set(g, l);
     }
@@ -695,73 +717,18 @@ export function computeHullPanelBounds(hull: IndexedHull, id: HullPanelId): Hull
 }
 
 /**
- * Converts a closed 2-manifold `PanelSolid` to a non-indexed `BufferGeometry` with:
- * - Hard split flat normals on all jamb walls and inner faces.
- * - Crease-angle smooth shared outer-skin vertex normals (eliminating diagonal quad shading stripes
- *   at LOD 1 while keeping sharp feature creases crisp, and full smooth curvature at LOD 2..4).
+ * Converts a closed 2-manifold `PanelSolid` to a `BufferGeometry` via the standard
+ * CAD `finalizeGeometry` finisher (flat faceted normals by default, or Three.js `toCreasedNormals`
+ * when smooth shading is toggled, plus world-scale box UVs for Bayer roughness/grime maps).
  */
-export function panelSolidToGeometry(solid: PanelSolid, lod = 1): THREE.BufferGeometry {
-  const posFlat = solid.positions.flat();
+export function panelSolidToGeometry(solid: PanelSolid, flatShading = true): THREE.BufferGeometry {
   const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(posFlat, 3));
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(solid.positions.flat(), 3));
   geo.setIndex(solid.triangles.flat());
-  const flat = geo.toNonIndexed();
-  flat.computeVertexNormals();
-  geo.dispose();
-
-  const triCount = solid.triangles.length;
-  const isOuterTri = new Uint8Array(triCount);
-  const faceNormals: ([number, number, number] | null)[] = new Array(triCount);
-  const vertToOuterTris = new Map<number, number[]>();
-
-  for (let t = 0; t < triCount; t++) {
-    const [a, b, c] = solid.triangles[t];
-    const outer = solid.sourceIds[a] >= 0 && solid.sourceIds[b] >= 0 && solid.sourceIds[c] >= 0;
-    if (!outer) continue;
-    isOuterTri[t] = 1;
-    const n = computeUnitFaceNormal([solid.positions[a], solid.positions[b], solid.positions[c]]);
-    faceNormals[t] = n;
-    if (!n) continue;
-    for (const v of [a, b, c]) {
-      let list = vertToOuterTris.get(v);
-      if (!list) {
-        list = [];
-        vertToOuterTris.set(v, list);
-      }
-      list.push(t);
-    }
-  }
-
-  const creaseDeg = lod <= 1 ? 32 : 62;
-  const creaseCos = Math.cos(THREE.MathUtils.degToRad(creaseDeg));
-  const dstNrm = flat.attributes.normal as THREE.BufferAttribute;
-
-  for (let t = 0; t < triCount; t++) {
-    if (!isOuterTri[t]) continue;
-    const nt = faceNormals[t];
-    if (!nt) continue;
-    const tri = solid.triangles[t];
-    const base = t * 3;
-    for (let corner = 0; corner < 3; corner++) {
-      const v = tri[corner];
-      const neighbors = vertToOuterTris.get(v);
-      if (!neighbors || neighbors.length <= 1) continue;
-      let sx = 0, sy = 0, sz = 0;
-      for (const u of neighbors) {
-        const nu = faceNormals[u];
-        if (!nu) continue;
-        if (nt[0] * nu[0] + nt[1] * nu[1] + nt[2] * nu[2] >= creaseCos) {
-          sx += nu[0];
-          sy += nu[1];
-          sz += nu[2];
-        }
-      }
-      const len = Math.hypot(sx, sy, sz);
-      if (len > 1e-8) {
-        dstNrm.setXYZ(base + corner, sx / len, sy / len, sz / len);
-      }
-    }
-  }
-  dstNrm.needsUpdate = true;
-  return flat;
+  return finalizeGeometry(geo, {
+    flatShading,
+    creaseDeg: 38,
+    uvTileM: 0.55,
+    forceBoxUVs: true,
+  });
 }
