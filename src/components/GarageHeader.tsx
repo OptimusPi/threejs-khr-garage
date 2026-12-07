@@ -1,16 +1,18 @@
 import React from 'react';
-import { Download, FolderOpen, Save, Share2 } from 'lucide-react';
+import { Camera, Download, FolderOpen, Save, Share2 } from 'lucide-react';
 import type { ExportForwardAxis, GarageMode, GlbValidationReport } from '../engine/vehicleSpecs';
 
 interface GarageHeaderProps {
   mode: GarageMode;
   flatShading?: boolean;
+  orthoCamera?: boolean;
   kolmoStyle?: boolean;
   forwardAxis: ExportForwardAxis;
   exporting?: boolean;
   lastValidation: GlbValidationReport | null;
   onSetMode: (m: GarageMode) => void;
   onToggleFlatShading?: () => void;
+  onToggleOrthoCamera?: () => void;
   onToggleKolmoStyle?: () => void;
   onSetForwardAxis: (axis: ExportForwardAxis) => void;
   onShareUrl?: () => void;
@@ -20,8 +22,8 @@ interface GarageHeaderProps {
 }
 
 export const GarageHeader: React.FC<GarageHeaderProps> = ({
-  mode, flatShading = true, kolmoStyle = false, forwardAxis, exporting = false, lastValidation,
-  onSetMode, onToggleFlatShading, onToggleKolmoStyle, onSetForwardAxis, onShareUrl, onSaveProject, onLoadProject, onExportGlb,
+  mode, flatShading = true, orthoCamera = false, kolmoStyle = false, forwardAxis, exporting = false, lastValidation,
+  onSetMode, onToggleFlatShading, onToggleOrthoCamera, onToggleKolmoStyle, onSetForwardAxis, onShareUrl, onSaveProject, onLoadProject, onExportGlb,
 }) => (
   <header className="min-h-9 shrink-0 flex items-center justify-between gap-2 py-1 pt-[max(0.25rem,env(safe-area-inset-top))] pl-[max(0.625rem,env(safe-area-inset-left))] pr-[max(0.625rem,env(safe-area-inset-right))] bg-[var(--surface-canvas)] border-b border-[var(--border-hairline)] z-30 overflow-x-auto no-scrollbar">
     <div className="flex items-center gap-2 shrink-0">
@@ -89,6 +91,21 @@ export const GarageHeader: React.FC<GarageHeaderProps> = ({
           </span>
         </button>
       )}
+      {onToggleOrthoCamera && mode !== 'test' && mode !== 'evolve' && (
+        <button
+          type="button"
+          onClick={onToggleOrthoCamera}
+          className={`touch-target inline-flex items-center justify-center gap-1 px-2 py-0.5 rounded-xs border whitespace-nowrap shrink-0 cursor-pointer ${
+            orthoCamera
+              ? 'bg-[var(--accent-gizmo)] text-zinc-950 border-cyan-300 font-semibold'
+              : 'bg-[var(--surface-dock)] border-[var(--border-hairline)] text-[var(--ink-primary)] hover:border-zinc-500'
+          }`}
+          title={orthoCamera ? 'Orthographic CAD projection active (click for Perspective)' : 'Perspective projection active (click for Orthographic CAD)'}
+          aria-label="Toggle perspective vs orthographic camera"
+        >
+          <Camera className="w-3 h-3" /> {orthoCamera ? 'Ortho' : 'Persp'}
+        </button>
+      )}
       {lastValidation && (
         <span
           className={`px-1.5 py-0.5 rounded-xs font-mono text-[10px] whitespace-nowrap shrink-0 border ${
@@ -114,12 +131,12 @@ export const GarageHeader: React.FC<GarageHeaderProps> = ({
       {onLoadProject && (
         <label
           className="touch-target inline-flex items-center justify-center gap-1 px-2 py-0.5 rounded-xs bg-[var(--surface-dock)] border border-[var(--border-hairline)] text-[var(--ink-primary)] hover:border-zinc-500 whitespace-nowrap shrink-0 cursor-pointer"
-          title="Load .kolmo-garage.json project"
+          title="Load .glb / .gltf vehicle or .kolmo-garage.json project"
         >
           <FolderOpen className="w-3 h-3" /> Load
           <input
             type="file"
-            accept=".kolmo-garage.json,.json,application/json"
+            accept=".glb,.gltf,.kolmo-garage.json,.json,model/gltf-binary,model/gltf+json,application/json"
             className="hidden"
             onChange={(e) => {
               const f = e.currentTarget.files?.[0];

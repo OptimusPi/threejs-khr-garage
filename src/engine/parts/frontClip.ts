@@ -11,31 +11,7 @@ import {
   type Vec2,
   type Vec3,
 } from '../cad';
-import { r3, U, type ArchSpan, type StationGrid, type VehicleBuildContext } from './buildContext';
-
-function buildMasterArchPolyline(
-  zStart: number,
-  zEnd: number,
-  arches: readonly ArchSpan[],
-  yBaseAt: (z: number) => number,
-): { z: number; y: number }[] {
-  const sorted = [...arches].sort((a, b) => a.az - b.az);
-  const out: { z: number; y: number }[] = [{ z: zStart, y: yBaseAt(zStart) }];
-  let cursor = zStart;
-  for (const a of sorted) {
-    const zLo = Math.max(cursor, a.zLo);
-    if (zLo > cursor + 1e-4) out.push({ z: zLo, y: yBaseAt(zLo) });
-    for (const pt of a.curvePts) {
-      if (pt.z < zStart - 1e-4 || pt.z > zEnd + 1e-4) continue;
-      if (pt.z > out[out.length - 1]!.z + 1e-4) {
-        out.push({ z: pt.z, y: Math.max(yBaseAt(pt.z), pt.y) });
-      }
-    }
-    cursor = Math.max(cursor, Math.min(zEnd, a.zHi));
-  }
-  if (zEnd > out[out.length - 1]!.z + 1e-4) out.push({ z: zEnd, y: yBaseAt(zEnd) });
-  return out;
-}
+import { r3, U, type StationGrid, type VehicleBuildContext } from './buildContext';
 
 function buildUnifiedChassisShell(
   g: StationGrid,

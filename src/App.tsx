@@ -128,6 +128,7 @@ export default function App() {
     [],
   );
   const [kolmoStyle, setKolmoStyle] = useState<boolean>(() => savedProject?.kolmoStyle ?? false);
+  const [orthoCamera, setOrthoCamera] = useState<boolean>(false);
   const [shapeCadOpen, setShapeCadOpen] = useState(false);
   const [tuneLutOpen, setTuneLutOpen] = useState(false);
   const [gravityId, setGravityId] = useState<TestPadGravityId>(() => savedProject?.gravityId ?? 'earth');
@@ -567,21 +568,6 @@ export default function App() {
     );
   }, [buildCurrentProjectPayload, groundLoadout.archetype]);
 
-  const handleLoadProject = useCallback(async (file: File) => {
-    try {
-      const parsed = parseGarageProject(await file.text());
-      await applyProjectDocument(parsed);
-      const saveRes = await saveGarageProjectIdb(parsed);
-      setStatusMessage(
-        saveRes.ok
-          ? `Loaded project ${file.name} (${parsed.loadout.archetype})`
-          : `Loaded ${file.name} (storage warning: ${saveRes.reason ?? 'unavailable'})`,
-      );
-    } catch (err) {
-      setStatusMessage(`Project load error: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }, [applyProjectDocument]);
-
   const clearPendingNativeKhr = useCallback(() => {
     const pending = pendingNativeKhrRef.current;
     pendingNativeKhrRef.current = null;
@@ -646,6 +632,30 @@ export default function App() {
       targetMode: gateTarget,
     });
   }, [clearPendingNativeKhr, mountNativeKhrCar]);
+
+  const handleLoadProject = useCallback(async (file: File) => {
+    try {
+      const lower = file.name.toLowerCase();
+      const headBuf = await file.slice(0, 4).arrayBuffer();
+      const isGlbMagic = headBuf.byteLength === 4 && new DataView(headBuf).getUint32(0, true) === 0x46546c67;
+      if (isGlbMagic || lower.endsWith('.glb') || lower.endsWith('.gltf')) {
+        const target: 'paint' | 'trace' | 'test' =
+          mode === 'trace' ? 'trace' : mode === 'test' ? 'test' : 'paint';
+        applyIngestedToGate(await ingestUniversalGarageFile(file), target);
+        return;
+      }
+      const parsed = parseGarageProject(await file.text());
+      await applyProjectDocument(parsed);
+      const saveRes = await saveGarageProjectIdb(parsed);
+      setStatusMessage(
+        saveRes.ok
+          ? `Loaded project ${file.name} (${parsed.loadout.archetype})`
+          : `Loaded ${file.name} (storage warning: ${saveRes.reason ?? 'unavailable'})`,
+      );
+    } catch (err) {
+      setStatusMessage(`Load error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [applyProjectDocument, applyIngestedToGate, mode]);
 
   const closeImportGate = useCallback(() => {
     clearPendingNativeKhr();
@@ -827,7 +837,7 @@ export default function App() {
       onDragLeave={() => { dragDepthRef.current = Math.max(0, dragDepthRef.current - 1); if (dragDepthRef.current === 0) setDragOver(false); }}
       onDrop={(e) => { e.preventDefault(); dragDepthRef.current = 0; setDragOver(false); const f = e.dataTransfer.files?.[0]; if (f) handleUploadFile(f, mode === 'trace' ? 'trace' : mode === 'test' ? 'test' : 'paint'); }}
     >
-      <GarageHeader mode={mode} flatShading={groundLoadout.flatShading ?? true} kolmoStyle={kolmoStyle} forwardAxis={forwardAxis} exporting={exporting} lastValidation={lastValidation} onSetMode={(m) => { setMode(m); if (m === 'trace' && !trace.guide) trace.useProceduralAsGuide(); }} onToggleFlatShading={() => updateLoadoutExternal((p) => ({ ...p, flatShading: !(p.flatShading ?? true) }))} onToggleKolmoStyle={() => setKolmoStyle((v) => !v)} onSetForwardAxis={setForwardAxis} onShareUrl={handleShareEntryUrl} onSaveProject={handleSaveProject} onLoadProject={handleLoadProject} onExportGlb={handleExportGlb} />
+      <GarageHeader mode={mode} flatShading={groundLoadout.flatShading ?? true} orthoCamera={orthoCamera} kolmoStyle={kolmoStyle} forwardAxis={forwardAxis} exporting={exporting} lastValidation={lastValidation} onSetMode={(m) => { setMode(m); if (m === 'trace' && !trace.guide) trace.useProceduralAsGuide(); }} onToggleFlatShading={() => updateLoadoutExternal((p) => ({ ...p, flatShading: !(p.flatShading ?? true) }))} onToggleOrthoCamera={() => setOrthoCamera((v) => !v)} onToggleKolmoStyle={() => setKolmoStyle((v) => !v)} onSetForwardAxis={setForwardAxis} onShareUrl={handleShareEntryUrl} onSaveProject={handleSaveProject} onLoadProject={handleLoadProject} onExportGlb={handleExportGlb} />
 
       <div className="relative flex-1 min-h-0 flex">
         {statusMessage && (
@@ -853,7 +863,7 @@ export default function App() {
           {driver && <button onClick={() => { driverRequest.current++; setDriver(null); }}>Remove driver</button>}
         </div>}
         <GarageScene driver={driver}
-          kolmoStyle={kolmoStyle} partOffsets={groundOffsets} testTelemetryRef={testTelemetryRef} mode={mode} archetype={groundLoadout.archetype} rig={rig} testRig={activeTestRig}
+          orthoCamera={orthoCamera} kolmoStyle={kolmoStyle} partOffsets={groundOffsets} testTelemetryRef={testTelemetryRef} mode={mode} archetype={groundLoadout.archetype} rig={rig} testRig={activeTestRig}
           nativeTestBundle={testSource === 'native_khr' ? nativeKhrCar?.bundle ?? null : null}
           paintSession={paintSessionRef.current} paintVersion={paintVersion} paintWireframe={paintWireframe} doorsOpen={doorsOpen} windowsOpen={windowsOpen} flipped={flipped} xray={xray}
           showPhysicsOverlays={showPhysicsOverlays} showIkDots={showIkDots} steerSweep={steerSweep} throttlePulse={throttlePulse}

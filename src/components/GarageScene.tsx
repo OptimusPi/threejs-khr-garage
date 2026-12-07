@@ -3,7 +3,7 @@ import type { BuiltBodyRig } from '../engine/seatedDriver';
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { Canvas, ThreeEvent, useFrame, useThree } from '@react-three/fiber';
-import { Bvh, Environment, GizmoHelper, GizmoViewport, Grid, Html, Lightformer, Line, OrbitControls, StatsGl, TransformControls } from '@react-three/drei';
+import { Bvh, Environment, GizmoHelper, GizmoViewport, Grid, Html, Lightformer, Line, OrbitControls, OrthographicCamera, PerspectiveCamera, StatsGl, TransformControls } from '@react-three/drei';
 import { damp } from 'maath/easing';
 import { type KhrAssetBundle } from '@khr3/core';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
@@ -61,6 +61,7 @@ export type PaintToolMode = 'knife' | 'face' | 'island' | 'brush' | 'fill' | 'wh
 export type PaintSnapView = 'left' | 'right' | 'top' | 'front' | 'rear' | 'iso';
 
 export interface GarageSceneProps {
+  orthoCamera?: boolean;
   kolmoStyle?: boolean;
   mode: GarageMode;
   archetype?: VehicleArchetypeId;
@@ -103,7 +104,7 @@ interface InnerProps extends GarageSceneProps {
 }
 
 const SceneInner: React.FC<InnerProps> = ({
-  kolmoStyle = false, mode, archetype = 'pickup', driver, rig, testRig, nativeTestBundle = null, partOffsets, paintSession, paintVersion = 0, paintWireframe = false,
+  orthoCamera = false, kolmoStyle = false, mode, archetype = 'pickup', driver, rig, testRig, nativeTestBundle = null, partOffsets, paintSession, paintVersion = 0, paintWireframe = false,
   doorsOpen, windowsOpen, flipped, xray, showPhysicsOverlays, showIkDots, steerSweep, throttlePulse,
   gravityId = 'earth', padPaused = false, padTimeScale = 1, ecctrlDebug = false, worldId = 'speedway',
   fireSlugNonce = 0, resetPadNonce = 0, testTelemetryRef, selectedPartName, onSelectPart,
@@ -717,7 +718,12 @@ const SceneInner: React.FC<InnerProps> = ({
         </Suspense>
       )}
 
-      <OrbitControls makeDefault enableDamping dampingFactor={0.08} maxPolarAngle={Math.PI * 0.92} maxDistance={mode === 'evolve' || worldId !== 'pad' ? 4000 : 100} />
+      {orthoCamera && mode !== 'test' && mode !== 'evolve' ? (
+        <OrthographicCamera makeDefault position={[8.5, 4.2, 9.2]} zoom={110} near={-60} far={2000} />
+      ) : (
+        <PerspectiveCamera makeDefault position={[8.5, 4.2, 9.2]} fov={38} near={0.008} far={12000} />
+      )}
+      <OrbitControls makeDefault enableDamping dampingFactor={0.08} minDistance={0.12} maxPolarAngle={Math.PI * 0.92} maxDistance={mode === 'evolve' || worldId !== 'pad' ? 4000 : 100} />
       {mode !== 'test' && mode !== 'evolve' && (
         <GizmoHelper alignment="top-right" margin={[54, 54]}>
           <GizmoViewport axisColors={['#ef4444', '#22c55e', '#3b82f6']} labelColor="#f2efe9" />
@@ -1061,7 +1067,7 @@ export const GarageScene: React.FC<GarageSceneProps> = (props) => {
             gl.domElement.style.touchAction = 'none';
             gl.domElement.addEventListener('webglcontextlost', (e) => e.preventDefault(), false);
           }}
-          camera={{ position: [8.5, 4.2, 9.2], fov: 38, near: 0.12, far: 12000 }}
+          camera={{ position: [8.5, 4.2, 9.2], fov: 38, near: 0.008, far: 12000 }}
           onPointerMissed={() => {
             if (props.mode === 'build') {
               props.onSelectPart(null);

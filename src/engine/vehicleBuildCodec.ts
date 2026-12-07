@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { CarConfigType } from '@pinkaphant/ecctrl/vehicle';
-import { getBayerGrimeTextures } from './cad/cadMaterials';
+import { attachCadSurfaceShader } from './cad/cadMaterials';
+import { applyCadCreaseAttributes } from './cad/cadOps';
 import {
   buildProceduralVehicle,
   type BuiltVehicleRig,
@@ -228,17 +229,17 @@ export function hydrateBuiltVehicleRig(payload: SerializedBuiltVehicleRig): Buil
     if (sg.uv) geo.setAttribute('uv', new THREE.BufferAttribute(sg.uv, 2));
     if (sg.color) geo.setAttribute('color', new THREE.BufferAttribute(sg.color, 3));
     if (sg.index) geo.setIndex(new THREE.BufferAttribute(sg.index, 1));
-    geo.computeBoundingBox();
-    geo.computeBoundingSphere();
-    return geo;
+    const withCreases = applyCadCreaseAttributes(geo, 18);
+    withCreases.computeBoundingBox();
+    withCreases.computeBoundingSphere();
+    return withCreases;
   });
 
-  const bayer = getBayerGrimeTextures();
-  const NO_GRIME_MATS = new Set(['Mat_Glass', 'Mat_MirrorPlane', 'Mat_Headlight', 'Mat_AmberSignal', 'Mat_Taillight', 'Mat_ChmslRed']);
+  const NO_SURFACE_SHADER_MATS = new Set(['Mat_Glass', 'Mat_MirrorPlane', 'Mat_Headlight', 'Mat_AmberSignal', 'Mat_Taillight', 'Mat_ChmslRed']);
   const hydratedMats = payload.materials.map((sm) => {
-    const useGrime = !sm.transparent && !NO_GRIME_MATS.has(sm.name);
+    const useSurfaceShader = !sm.transparent && !NO_SURFACE_SHADER_MATS.has(sm.name);
     if (sm.kind === 'physical') {
-      return new THREE.MeshPhysicalMaterial({
+      const mat = new THREE.MeshPhysicalMaterial({
         name: sm.name,
         color: sm.color,
         roughness: sm.roughness,
@@ -252,10 +253,10 @@ export function hydrateBuiltVehicleRig(payload: SerializedBuiltVehicleRig): Buil
         flatShading: sm.flatShading,
         side: sm.side,
         vertexColors: sm.vertexColors,
-        ...(useGrime ? { roughnessMap: bayer.roughnessMap, map: bayer.grimeMap } : {}),
       });
+      return useSurfaceShader ? attachCadSurfaceShader(mat) : mat;
     }
-    return new THREE.MeshStandardMaterial({
+    const mat = new THREE.MeshStandardMaterial({
       name: sm.name,
       color: sm.color,
       roughness: sm.roughness,
@@ -267,8 +268,8 @@ export function hydrateBuiltVehicleRig(payload: SerializedBuiltVehicleRig): Buil
       flatShading: sm.flatShading,
       side: sm.side,
       vertexColors: sm.vertexColors,
-      ...(useGrime ? { roughnessMap: bayer.roughnessMap, map: bayer.grimeMap } : {}),
     });
+    return useSurfaceShader ? attachCadSurfaceShader(mat) : mat;
   });
 
   const hydrateNode = (sn: SerializedNode): THREE.Object3D => {

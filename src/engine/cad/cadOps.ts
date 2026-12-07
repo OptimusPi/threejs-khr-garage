@@ -94,6 +94,101 @@ export function applyBoxUVs(geometry: THREE.BufferGeometry, tileMeters = 0.55): 
   return geometry;
 }
 
+/**
+ * Computes non-indexed barycentric coordinates (`_cadBary`) and sharp-crease edge masks (`_cadEdge`)
+ * so CAD materials can render an exact `1.0 px` `fwidth()` screen-space border along real 3D creases
+ * and panel boundaries while hiding coplanar internal quad diagonals.
+ */
+export function applyCadCreaseAttributes(
+  rawGeo: THREE.BufferGeometry,
+  creaseDeg = 18,
+): THREE.BufferGeometry {
+  const geo = rawGeo.index ? rawGeo.toNonIndexed() : rawGeo;
+  if (geo !== rawGeo) rawGeo.dispose();
+  const pos = geo.getAttribute('position') as THREE.BufferAttribute | undefined;
+  if (!pos || pos.count < 3) return geo;
+
+  const triCount = Math.floor(pos.count / 3);
+  const faceNormals = new Float32Array(triCount * 3);
+  const vertKeys = new Array<string>(pos.count);
+  const quant = (v: number): number => Math.round(v * 5000); // 0.2 mm spatial snap for edge adjacency
+
+  for (let i = 0; i < pos.count; i++) {
+    vertKeys[i] = `${quant(pos.getX(i))},${quant(pos.getY(i))},${quant(pos.getZ(i))}`;
+  }
+
+  const edgeTris = new Map<string, number[]>();
+  const makeEdgeKey = (a: string, b: string): string => (a < b ? `${a}|${b}` : `${b}|${a}`);
+
+  for (let t = 0; t < triCount; t++) {
+    const i0 = t * 3;
+    const i1 = i0 + 1;
+    const i2 = i0 + 2;
+    _vA.fromBufferAttribute(pos, i0);
+    _vB.fromBufferAttribute(pos, i1);
+    _vC.fromBufferAttribute(pos, i2);
+    _e1.subVectors(_vB, _vA);
+    _e2.subVectors(_vC, _vA);
+    _nrm.crossVectors(_e1, _e2);
+    const len = _nrm.length();
+    if (len > 1e-10) {
+      faceNormals[t * 3] = _nrm.x / len;
+      faceNormals[t * 3 + 1] = _nrm.y / len;
+      faceNormals[t * 3 + 2] = _nrm.z / len;
+    }
+    const k0 = vertKeys[i0]!;
+    const k1 = vertKeys[i1]!;
+    const k2 = vertKeys[i2]!;
+    for (const ek of [makeEdgeKey(k1, k2), makeEdgeKey(k2, k0), makeEdgeKey(k0, k1)]) {
+      const list = edgeTris.get(ek);
+      if (list) list.push(t);
+      else edgeTris.set(ek, [t]);
+    }
+  }
+
+  const cosThresh = Math.cos(THREE.MathUtils.degToRad(creaseDeg));
+  const isCreaseEdge = (t: number, ek: string): number => {
+    const list = edgeTris.get(ek);
+    if (!list || list.length !== 2) return 1; // open boundary or non-manifold seam
+    const other = list[0] === t ? list[1]! : list[0]!;
+    const dot =
+      faceNormals[t * 3]! * faceNormals[other * 3]! +
+      faceNormals[t * 3 + 1]! * faceNormals[other * 3 + 1]! +
+      faceNormals[t * 3 + 2]! * faceNormals[other * 3 + 2]!;
+    return dot < cosThresh ? 1 : 0;
+  };
+
+  const bary = new Float32Array(pos.count * 3);
+  const edgeMask = new Float32Array(pos.count * 3);
+
+  for (let t = 0; t < triCount; t++) {
+    const i0 = t * 3;
+    const i1 = i0 + 1;
+    const i2 = i0 + 2;
+    const k0 = vertKeys[i0]!;
+    const k1 = vertKeys[i1]!;
+    const k2 = vertKeys[i2]!;
+    // Edge m0 is opposite v0 (k1-k2, where bary.x == 0); m1 opposite v1 (k2-k0); m2 opposite v2 (k0-k1)
+    const m0 = isCreaseEdge(t, makeEdgeKey(k1, k2));
+    const m1 = isCreaseEdge(t, makeEdgeKey(k2, k0));
+    const m2 = isCreaseEdge(t, makeEdgeKey(k0, k1));
+
+    bary[i0 * 3] = 1; bary[i0 * 3 + 1] = 0; bary[i0 * 3 + 2] = 0;
+    bary[i1 * 3] = 0; bary[i1 * 3 + 1] = 1; bary[i1 * 3 + 2] = 0;
+    bary[i2 * 3] = 0; bary[i2 * 3 + 1] = 0; bary[i2 * 3 + 2] = 1;
+
+    for (const vi of [i0, i1, i2]) {
+      edgeMask[vi * 3] = m0;
+      edgeMask[vi * 3 + 1] = m1;
+      edgeMask[vi * 3 + 2] = m2;
+    }
+  }
+
+  geo.setAttribute('_cadBary', new THREE.BufferAttribute(bary, 3));
+  geo.setAttribute('_cadEdge', new THREE.BufferAttribute(edgeMask, 3));
+  return geo;
+}
+
 export interface FinalizeGeometryOptions {
   /** Crisp faceted flat shading (default `true`); when `false`, computes creased smooth normals via Three.js `toCreasedNormals`. */
   flatShading?: boolean;
@@ -142,6 +237,7 @@ export function finalizeGeometry(
   if (opts.forceBoxUVs || !geo.getAttribute('uv')) {
     applyBoxUVs(geo, uvTileM);
   }
+  geo = applyCadCreaseAttributes(geo, 18);
   geo.computeBoundingBox();
   geo.computeBoundingSphere();
   return geo;

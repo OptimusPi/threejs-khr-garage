@@ -42,9 +42,12 @@ import { ARCHETYPE_SPECS, DEFAULT_LOADOUT, type VehicleArchetypeId, type Vehicle
 import { buildTestPadMovement } from './testPadInput';
 import {
   buildPaintSessionFromObject,
+  ingestUniversalGarageFile,
   restorePaintSession,
   serializePaintSession,
 } from './paintSegmenter';
+import { applyCadCreaseAttributes } from './cad/cadOps';
+import { VEHICLE_GAUGE } from './specs/types';
 import { autoSegmentUncutVehicle, compilePaintSessionToVehicleRig } from './paintVehicleRig';
 import {
   compileTracedShellToVehicleRig,
@@ -908,5 +911,40 @@ test('GarageProjectDocumentV2 lossless round-trip, V1 migration, non-destructive
     assert.throws(() => parseGarageProject('{"schemaVersion":999}'), /Unsupported garage project schemaVersion/);
   } finally {
     session.dispose();
+  }
+});
+
+test('1px crease mask, scalar PBR export, and direct .glb file ingest', async () => {
+  ensureHeadlessFileReader();
+  assert.ok(VEHICLE_GAUGE.glassThicknessM <= 0.01, 'expected bounded automotive glass thickness');
+
+  // 1) 1px crease attribute hides internal flat quad diagonals (0) and marks 90-deg box corners (1)
+  const boxGeo = applyCadCreaseAttributes(new THREE.BoxGeometry(1, 1, 1), 18);
+  const cadEdge = boxGeo.getAttribute('_cadEdge') as THREE.BufferAttribute;
+  assert.equal(cadEdge.count, 36);
+  let zeroCount = 0;
+  let oneCount = 0;
+  for (let i = 0; i < cadEdge.count; i++) {
+    for (const comp of [cadEdge.getX(i), cadEdge.getY(i), cadEdge.getZ(i)]) {
+      if (comp === 0) zeroCount++;
+      else if (comp === 1) oneCount++;
+    }
+  }
+  // Each of the 12 triangles on a cube has 2 sharp 90-deg edges (1) and 1 coplanar quad diagonal (0)
+  assert.equal(zeroCount, 36);
+  assert.equal(oneCount, 72);
+  boxGeo.dispose();
+
+  // 2) Direct .glb ingest via ingestUniversalGarageFile
+  const rig = buildProceduralVehicle({ ...DEFAULT_LOADOUT, archetype: 'pickup' });
+  try {
+    const exported = await exportVehicleGlb(rig);
+    const ingested = await ingestUniversalGarageFile({ name: 'test_pickup.glb', data: exported.buffer });
+    assert.equal(ingested.format, 'glb');
+    assert.ok(ingested.rawTriCount > 100);
+    assert.ok(ingested.nativeKhrBundle, 'expected native KHR bundle recognized on .glb import');
+    disposeKhrBundle(ingested.nativeKhrBundle!);
+  } finally {
+    rig.dispose();
   }
 });

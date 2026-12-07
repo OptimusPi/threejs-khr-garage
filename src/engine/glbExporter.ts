@@ -52,6 +52,8 @@ function bakeFlatNormalsForExport(root: THREE.Object3D): THREE.BufferGeometry[] 
       geo.normalizeNormals();
     }
     if (!Array.isArray(obj.material)) geo.clearGroups();
+    geo.deleteAttribute('_cadBary');
+    geo.deleteAttribute('_cadEdge');
     obj.geometry = geo;
     tempGeos.push(geo);
   });

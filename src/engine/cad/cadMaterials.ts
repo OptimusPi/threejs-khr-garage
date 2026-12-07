@@ -58,13 +58,14 @@ export interface BayerGrimeTextureSet {
 let cachedBayerTextures: BayerGrimeTextureSet | null = null;
 
 /**
- * Generates deterministic, tileable 64x64 RGB555 Bayer-dithered roughness and subtle micro-grime
- * textures with `THREE.NearestFilter` so every faceted triangle catches distinct light variation.
+ * Generates deterministic, tileable 256x256 trilinear/anisotropic sheet-metal roughness and subtle
+ * micro-grime textures so close-up zoom reads as crisp matte-satin metal (never giant pixel blocks),
+ * paired with screen-space `1px` RGB555 Bayer dithering and `1px` `fwidth()` crease borders.
  */
 export function getBayerGrimeTextures(): BayerGrimeTextureSet {
   if (cachedBayerTextures) return cachedBayerTextures;
 
-  const size = 64;
+  const size = 256;
   const roughData = new Uint8Array(size * size * 4);
   const grimeData = new Uint8Array(size * size * 4);
 
@@ -72,23 +73,20 @@ export function getBayerGrimeTextures(): BayerGrimeTextureSet {
     for (let x = 0; x < size; x++) {
       const u = x / size;
       const v = y / size;
-      const coarse = tileableValueNoise(u, v, 4, 17);
-      const med = tileableValueNoise(u, v, 8, 53);
-      const fine = tileableValueNoise(u, v, 16, 97);
+      const coarse = tileableValueNoise(u, v, 8, 17);
+      const med = tileableValueNoise(u, v, 24, 53);
+      const fine = tileableValueNoise(u, v, 64, 97);
       const grain = hash2D(x, y, 211);
-      // Subtle directional grime/sheet-metal brushing
-      const streak = tileableValueNoise(u, v * 0.5, 8, 307);
+      // Subtle directional sheet-metal brushing
+      const streak = tileableValueNoise(u, v * 0.5, 32, 307);
 
-      const grimeSignal = coarse * 0.42 + med * 0.28 + fine * 0.18 + streak * 0.08 + grain * 0.04;
-      // Roughness multiplier in [0.68, 1.00] quantized to RGB555 via 4x4 Bayer matrix
-      const rough01 = 0.68 + grimeSignal * 0.32;
-      const rByte = quantizeRgb555Bayer(rough01, x, y, 0.95);
+      const grimeSignal = coarse * 0.34 + med * 0.30 + fine * 0.22 + streak * 0.09 + grain * 0.05;
+      const rough01 = 0.74 + grimeSignal * 0.26;
+      const rByte = quantizeRgb555Bayer(rough01, x, y, 0.55);
 
-      // Subtle neutral-warm RGB555 Bayer albedo micro-grime [0.87..1.00] so every tri reads clearly
-      const baseAlbedo = 0.87 + grimeSignal * 0.13;
-      const gR = quantizeRgb555Bayer(baseAlbedo, x, y, 0.9);
-      const gG = quantizeRgb555Bayer(baseAlbedo * 0.996, x + 1, y, 0.9);
-      const gB = quantizeRgb555Bayer(baseAlbedo * 0.99, x, y + 1, 0.9);
+      // Subtle clean micro-grime [0.92..1.00] without coarse macro-checkerboarding
+      const baseAlbedo = 0.92 + grimeSignal * 0.08;
+      const gByte = quantizeRgb555Bayer(baseAlbedo, x, y, 0.45);
 
       const off = (y * size + x) * 4;
       roughData[off] = rByte;
@@ -96,9 +94,9 @@ export function getBayerGrimeTextures(): BayerGrimeTextureSet {
       roughData[off + 2] = rByte;
       roughData[off + 3] = 255;
 
-      grimeData[off] = gR;
-      grimeData[off + 1] = gG;
-      grimeData[off + 2] = gB;
+      grimeData[off] = gByte;
+      grimeData[off + 1] = gByte;
+      grimeData[off + 2] = gByte;
       grimeData[off + 3] = 255;
     }
   }
@@ -107,9 +105,10 @@ export function getBayerGrimeTextures(): BayerGrimeTextureSet {
     const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
     tex.wrapS = THREE.RepeatWrapping;
     tex.wrapT = THREE.RepeatWrapping;
-    tex.magFilter = THREE.NearestFilter;
-    tex.minFilter = THREE.NearestFilter;
-    tex.generateMipmaps = false;
+    tex.magFilter = THREE.LinearFilter;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.generateMipmaps = true;
+    tex.anisotropy = 8;
     tex.colorSpace = colorSpace;
     tex.userData = { sharedCadCache: true, rgb555Bayer: true };
     tex.needsUpdate = true;
@@ -121,6 +120,101 @@ export function getBayerGrimeTextures(): BayerGrimeTextureSet {
     grimeMap: configure(grimeData, THREE.SRGBColorSpace),
   };
   return cachedBayerTextures;
+}
+
+const cadShaderPatched = new WeakSet<THREE.Material>();
+
+/**
+ * Attaches exact `1px` `fwidth()` crease/panel-edge ink borders (`_cadBary` + `_cadEdge`) and
+ * `1px` screen-space RGB555 (`0..31`) `4x4` Bayer ordered dithering (`gl_FragCoord.xy`) to any
+ * opaque CAD `MeshStandardMaterial` / `MeshPhysicalMaterial`.
+ */
+export function attachCadSurfaceShader<T extends THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial>(
+  mat: T,
+): T {
+  if (cadShaderPatched.has(mat) || mat.transparent) return mat;
+  cadShaderPatched.add(mat);
+
+  const prevBeforeCompile = mat.onBeforeCompile;
+  const prevCacheKey = mat.customProgramCacheKey;
+
+  mat.onBeforeCompile = (shader, renderer) => {
+    prevBeforeCompile.call(mat, shader, renderer);
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+attribute vec3 _cadBary;
+attribute vec3 _cadEdge;
+varying vec3 vCadBary;
+varying vec3 vCadEdge;`,
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+vCadBary = _cadBary;
+vCadEdge = _cadEdge;`,
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+varying vec3 vCadBary;
+varying vec3 vCadEdge;
+
+float cadBayer4x4( vec2 fc ) {
+  ivec2 p = ivec2( mod( floor( fc ), 4.0 ) );
+  int idx = p.y * 4 + p.x;
+  float r = 0.0;
+  if ( idx == 0 ) r = 0.0;
+  else if ( idx == 1 ) r = 8.0;
+  else if ( idx == 2 ) r = 2.0;
+  else if ( idx == 3 ) r = 10.0;
+  else if ( idx == 4 ) r = 12.0;
+  else if ( idx == 5 ) r = 4.0;
+  else if ( idx == 6 ) r = 14.0;
+  else if ( idx == 7 ) r = 6.0;
+  else if ( idx == 8 ) r = 3.0;
+  else if ( idx == 9 ) r = 11.0;
+  else if ( idx == 10 ) r = 1.0;
+  else if ( idx == 11 ) r = 9.0;
+  else if ( idx == 12 ) r = 15.0;
+  else if ( idx == 13 ) r = 7.0;
+  else if ( idx == 14 ) r = 13.0;
+  else r = 5.0;
+  return ( r + 0.5 ) / 16.0 - 0.5;
+}`,
+      )
+      .replace(
+        '#include <dithering_fragment>',
+        `#include <dithering_fragment>
+{
+  // 1) Screen-space 1px RGB555 (5-bit 0..31) 4x4 Bayer ordered dither
+  float bayer = cadBayer4x4( gl_FragCoord.xy );
+  vec3 q555 = floor( clamp( gl_FragColor.rgb, 0.0, 1.0 ) * 31.0 + bayer * 0.72 + 0.5 ) / 31.0;
+  gl_FragColor.rgb = mix( gl_FragColor.rgb, clamp( q555, 0.0, 1.0 ), 0.65 );
+
+  // 2) Exact 1.0px screen-space crease & boundary border via fwidth(vCadBary)
+  float hasBary = step( 0.001, vCadBary.x + vCadBary.y + vCadBary.z );
+  vec3 dBary = max( fwidth( vCadBary ), vec3( 1e-5 ) );
+  vec3 pxDist = vCadBary / dBary;
+  vec3 edgeLine = ( 1.0 - smoothstep( 0.35, 1.25, pxDist ) ) * step( 0.5, vCadEdge ) * hasBary;
+  float edgeInk = max( edgeLine.x, max( edgeLine.y, edgeLine.z ) );
+  float baseLuma = dot( gl_FragColor.rgb, vec3( 0.2126, 0.7152, 0.0722 ) );
+  vec3 inkColor = baseLuma < 0.06 ? vec3( 0.20, 0.25, 0.34 ) : gl_FragColor.rgb * 0.22;
+  gl_FragColor.rgb = mix( gl_FragColor.rgb, inkColor, edgeInk * 0.85 );
+}`,
+      );
+  };
+
+  mat.customProgramCacheKey = () => {
+    const base = prevCacheKey ? prevCacheKey.call(mat) : '';
+    return base ? `${base}|cad-1px-rgb555-v1` : 'cad-1px-rgb555-v1';
+  };
+  mat.needsUpdate = true;
+  return mat;
 }
 
 export interface CadMaterialOptions {
@@ -141,7 +235,8 @@ export function createCadMaterial(
   flatShading = true,
   opts?: CadMaterialOptions,
 ): THREE.MeshPhysicalMaterial {
-  return new THREE.MeshPhysicalMaterial({
+  const useSurfaceShader = !opts?.noGrime && !opts?.transparent;
+  const mat = new THREE.MeshPhysicalMaterial({
     name,
     color,
     roughness: opts?.roughness ?? 0.52,
@@ -155,6 +250,7 @@ export function createCadMaterial(
     flatShading,
     side: opts?.transparent ? THREE.DoubleSide : THREE.FrontSide,
   });
+  return useSurfaceShader ? attachCadSurfaceShader(mat) : mat;
 }
 
 export interface VehicleMaterialPalette {

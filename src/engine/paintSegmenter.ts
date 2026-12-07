@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { loadKhrGlb, disposeKhrBundle, type KhrAssetBundle } from '@khr3/core';
@@ -11,9 +12,30 @@ import { countObjectRawTris, extractAndDecimateMeshes } from './meshDecimator';
 import { buildProceduralVehicle } from './vehicleBuilder';
 import type { KolmogorovDriveTune } from './kolmogorovTune';
 
+let sharedGarageDracoLoader: DRACOLoader | null = null;
+
+function getSharedGarageDracoLoader(): DRACOLoader {
+  if (!sharedGarageDracoLoader) {
+    sharedGarageDracoLoader = new DRACOLoader();
+    sharedGarageDracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.7/');
+  }
+  return sharedGarageDracoLoader;
+}
+
 function createGarageGltfLoader(): GLTFLoader {
   const loader = new GLTFLoader();
+  loader.setDRACOLoader(getSharedGarageDracoLoader());
   loader.setMeshoptDecoder(MeshoptDecoder);
+  if (typeof document === 'undefined' && typeof createImageBitmap === 'undefined') {
+    loader.register(() => ({
+      name: 'garage-headless-texture-stub',
+      loadTexture() {
+        const tex = new THREE.Texture();
+        tex.needsUpdate = false;
+        return Promise.resolve(tex);
+      },
+    }));
+  }
   return loader;
 }
 
