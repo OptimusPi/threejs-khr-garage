@@ -109,7 +109,7 @@ function isClosedTriangleMesh(geometry: THREE.BufferGeometry): boolean {
   if (count === 0) return false;
 
   const vertexIds = new Map<string, number>();
-  const edgeUse = new Map<string, number>();
+  const edgeUse = new Map<string, { count: number; directionSum: number }>();
   let nextVertexId = 0;
   const ids = new Int32Array(count);
 
@@ -128,14 +128,17 @@ function isClosedTriangleMesh(geometry: THREE.BufferGeometry): boolean {
     if (ids[i] === ids[i + 1] || ids[i] === ids[i + 2] || ids[i + 1] === ids[i + 2]) continue;
     for (const [a, b] of [[ids[i], ids[i + 1]], [ids[i + 1], ids[i + 2]], [ids[i + 2], ids[i]]]) {
       const key = a < b ? `${a}:${b}` : `${b}:${a}`;
-      edgeUse.set(key, (edgeUse.get(key) ?? 0) + 1);
+      const use = edgeUse.get(key) ?? { count: 0, directionSum: 0 };
+      use.count++;
+      use.directionSum += a < b ? 1 : -1;
+      edgeUse.set(key, use);
     }
   }
-  return edgeUse.size > 0 && Array.from(edgeUse.values()).every((uses) => uses === 2);
+  return edgeUse.size > 0 && Array.from(edgeUse.values()).every(({ count, directionSum }) => count === 2 && directionSum === 0);
 }
 
 /**
- * Integrates each mesh in `root` local space. Closed solids use signed tetrahedron
+ * Integrates each mesh in `root` local space. Closed, consistently wound solids use signed tetrahedron
  * volume and first moments after the complete affine world transform. Open panels
  * use exact triangle area/centroids and an explicit shell-thickness mass model.
  */
