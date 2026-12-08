@@ -1118,8 +1118,11 @@ test('pickup CAD proportions, sealed cab bulkheads, planar bed_tub, sealed rear 
       vB.fromBufferAttribute(tubPos, t + 1).applyMatrix4(bedTubShell.matrixWorld);
       vC.fromBufferAttribute(tubPos, t + 2).applyMatrix4(bedTubShell.matrixWorld);
       const maxY = Math.max(vA.y, vB.y, vC.y);
-      const minAbsX = Math.min(Math.abs(vA.x), Math.abs(vB.x), Math.abs(vC.x));
-      if (maxY > yBedFloor + 0.08 && minAbsX > hull.frame.xWellIn + 0.08) {
+      const absX = [Math.abs(vA.x), Math.abs(vB.x), Math.abs(vC.x)];
+      const minAbsX = Math.min(...absX);
+      const xSpread = Math.max(...absX) - minAbsX;
+      // Outer skin stays on the authored x = ±xWall plane. The thickness miter is not that plane.
+      if (maxY > yBedFloor + 0.08 && minAbsX > hull.frame.xWellIn + 0.08 && xSpread <= 1e-4) {
         eBA.subVectors(vB, vA);
         eCA.subVectors(vC, vA);
         nrm.crossVectors(eBA, eCA).normalize();

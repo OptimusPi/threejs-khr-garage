@@ -10,7 +10,7 @@ export default defineConfig({
       output: {
         keepNames: true,
         codeSplitting: {
-          includeDependenciesRecursively: false,
+          includeDependenciesRecursively: true,
           groups: [
             {
               name: 'rapier',

@@ -11,7 +11,51 @@ import {
   type Vec2,
   type Vec3,
 } from '../cad';
-import { computePickupBedEnvelope, r3, U, type StationGrid, type VehicleBuildContext } from './buildContext';
+import { computePickupBedEnvelope, qDown, r3, U, type StationGrid, type VehicleBuildContext } from './buildContext';
+
+/** One wheel well: arch crown plus the inner wall down to the sill. Left is mirrored for the right. */
+function pushWheelWell(
+  faces: ShellFace[],
+  z0: number,
+  z1: number,
+  y0: number,
+  y1: number,
+  xInner0: number,
+  xInner1: number,
+  xOuter0: number,
+  xOuter1: number,
+  yWallBot: number,
+): void {
+  faces.push([
+    [xInner0, y0, z0],
+    [xOuter0, y0, z0],
+    [xOuter1, y1, z1],
+    [xInner1, y1, z1],
+  ]);
+  const eps = 1e-4;
+  const up0 = y0 > yWallBot + eps;
+  const up1 = y1 > yWallBot + eps;
+  if (up0 && up1) {
+    faces.push([
+      [xInner0, yWallBot, z0],
+      [xInner0, y0, z0],
+      [xInner1, y1, z1],
+      [xInner1, yWallBot, z1],
+    ]);
+  } else if (up1) {
+    faces.push([
+      [xInner0, yWallBot, z0],
+      [xInner1, y1, z1],
+      [xInner1, yWallBot, z1],
+    ]);
+  } else if (up0) {
+    faces.push([
+      [xInner0, yWallBot, z0],
+      [xInner0, y0, z0],
+      [xInner1, yWallBot, z1],
+    ]);
+  }
+}
 
 function buildUnifiedChassisStructures(
   g: StationGrid,
@@ -31,7 +75,7 @@ function buildUnifiedChassisStructures(
 
   const rawStops = [
     zStart,
-    ...hull.stations.filter((z) => z > zStart + 0.004 && z < zEnd - 0.004),
+    ...hull.stations.filter((z) => z > zStart + 0.001 && z < zEnd - 0.001),
     ...(pickupBed ? pickupBed.stops.map((s) => s.z) : []),
     planes.zCabBack,
     planes.zCowl,
@@ -42,7 +86,7 @@ function buildUnifiedChassisStructures(
   const zStops: number[] = [];
   for (const z of rawStops) {
     const qz = r3(z);
-    if (zStops.length === 0 || qz - zStops[zStops.length - 1]! >= 0.004) {
+    if (zStops.length === 0 || qz - zStops[zStops.length - 1]! >= 0.001) {
       zStops.push(qz);
     } else if (Math.abs(qz - zEnd) < 1e-5) {
       zStops[zStops.length - 1] = qz;
@@ -82,89 +126,44 @@ function buildUnifiedChassisStructures(
       continue;
     }
 
-    const y0 = up0 ? p0.y : ySill;
-    const y1 = up1 ? p1.y : ySill;
-    const zm = 0.5 * (p0.z + p1.z);
-    if (pickupBed && zm < planes.zCabBack) {
-      // Under a pickup bed, `bed_tub` owns the inboard boxed wheelhouse; seal the outer cavity
-      // from `xLinerTuck` (`xLinerTuck + linerT <= xWall - 2 mm`, strictly disjoint from `bed_tub_shell`)
-      // out into the mid-wall of `truckbed_side_l/r`, plus a vertical off-peak closure skirt up to
-      // `tubBottomYAt(z) - 2 mm` so zero daylight leaks along the sloped arch quarters.
-      const xTuck = pickupBed.xLinerTuck;
-      const yL0 = r3(Math.min(g.beltY - wallT - 0.004, y0 + 0.004));
-      const yL1 = r3(Math.min(g.beltY - wallT - 0.004, y1 + 0.004));
-      const xOut0 = r3(Math.max(xTuck + 0.010, surface.wallXAt(p0.z, yL0) - wallT * 0.45));
-      const xOut1 = r3(Math.max(xTuck + 0.010, surface.wallXAt(p1.z, yL1) - wallT * 0.45));
-      archFacesL.push([
-        [xTuck, yL0, p0.z],
-        [xOut0, yL0, p0.z],
-        [xOut1, yL1, p1.z],
-        [xTuck, yL1, p1.z],
-      ]);
-
-      const ySkirt0 = r3(
-        Math.min(pickupBed.railLipYAt(p0.z), Math.max(yL0, pickupBed.tubBottomYAt(p0.z) - 0.004)),
-      );
-      const ySkirt1 = r3(
-        Math.min(pickupBed.railLipYAt(p1.z), Math.max(yL1, pickupBed.tubBottomYAt(p1.z) - 0.004)),
-      );
-      const hasS0 = ySkirt0 > yL0 + 1e-3;
-      const hasS1 = ySkirt1 > yL1 + 1e-3;
-      if (hasS0 && hasS1) {
-        archFacesL.push([
-          [xTuck, yL0, p0.z],
-          [xTuck, yL1, p1.z],
-          [xTuck, ySkirt1, p1.z],
-          [xTuck, ySkirt0, p0.z],
-        ]);
-      } else if (hasS0) {
-        archFacesL.push([
-          [xTuck, yL0, p0.z],
-          [xTuck, yL1, p1.z],
-          [xTuck, ySkirt0, p0.z],
-        ]);
-      } else if (hasS1) {
-        archFacesL.push([
-          [xTuck, yL0, p0.z],
-          [xTuck, yL1, p1.z],
-          [xTuck, ySkirt1, p1.z],
-        ]);
+    const yEdge0 = up0 ? p0.y : ySill;
+    const yEdge1 = up1 ? p1.y : ySill;
+    const underBed = pickupBed != null && (p0.z + p1.z) * 0.5 < planes.zCabBack;
+    const yOpen0 = r3(Math.min(g.beltY - wallT - 0.004, Math.max(ySill, up0 ? yEdge0 + 0.004 : ySill)));
+    const yOpen1 = r3(Math.min(g.beltY - wallT - 0.004, Math.max(ySill, up1 ? yEdge1 + 0.004 : ySill)));
+    const yA0 = underBed && pickupBed ? qDown(pickupBed.tubBottomYAt(p0.z) - 0.001) : yOpen0;
+    const yA1 = underBed && pickupBed ? qDown(pickupBed.tubBottomYAt(p1.z) - 0.001) : yOpen1;
+    // Rear liner starts outboard of the bed tub. Front liner owns the whole well.
+    const xInner = underBed && pickupBed ? pickupBed.xLinerTuck : xWellIn;
+    const rearArch = hull.arches.find((a) => a.cz < planes.zCabBack);
+    const halfW = hull.spec.widthM * 0.5;
+    const wxAbs = Math.max(0.14, halfW - hull.frame.wheelWidth * 0.42);
+    const tireIn = wxAbs - hull.frame.wheelWidth * 0.5;
+    const tireOut = wxAbs + hull.frame.wheelWidth * 0.5;
+    const segmentInTire =
+      underBed &&
+      rearArch != null &&
+      xInner > tireIn - 0.002 &&
+      xInner < tireOut + 0.002 &&
+      Math.min(p0.z, p1.z) < rearArch.cz + rearArch.r &&
+      Math.max(p0.z, p1.z) > rearArch.cz - rearArch.r;
+    const yWallBot = segmentInTire ? Math.max(yA0, yA1) + 1 : r3(ySill - 0.002);
+    const xSkin0 = r3(Math.max(xInner + 0.012, surface.wallXAt(p0.z, yOpen0) - wallT * 0.5));
+    const xSkin1 = r3(Math.max(xInner + 0.012, surface.wallXAt(p1.z, yOpen1) - wallT * 0.5));
+    if (underBed && pickupBed) {
+      const xTub = pickupBed.xWallOuter + 0.002;
+      const xJoin0 = r3(Math.min(xSkin0, xTub));
+      const xJoin1 = r3(Math.min(xSkin1, xTub));
+      pushWheelWell(archFacesL, p0.z, p1.z, yA0, yA1, xInner, xInner, xJoin0, xJoin1, yWallBot);
+      if (xSkin0 > xJoin0 + 0.004 && xSkin1 > xJoin1 + 0.004) {
+        pushWheelWell(
+          archFacesL, p0.z, p1.z, yOpen0, yOpen1,
+          xJoin0, xJoin1, xSkin0, xSkin1,
+          Math.max(yOpen0, yOpen1) + 1,
+        );
       }
-      continue;
-    }
-
-    const yA0 = r3(Math.min(g.beltY - wallT - 0.004, up0 ? y0 + 0.004 : ySill));
-    const yA1 = r3(Math.min(g.beltY - wallT - 0.004, up1 ? y1 + 0.004 : ySill));
-    const xArchOut0 = r3(Math.max(xWellIn + 0.012, surface.wallXAt(p0.z, yA0) - wallT * 0.5));
-    const xArchOut1 = r3(Math.max(xWellIn + 0.012, surface.wallXAt(p1.z, yA1) - wallT * 0.5));
-    archFacesL.push([
-      [xWellIn, yA0, p0.z],
-      [xArchOut0, yA0, p0.z],
-      [xArchOut1, yA1, p1.z],
-      [xWellIn, yA1, p1.z],
-    ]);
-    const yArchWallBot = r3(ySill - 0.002);
-    const upA0 = yA0 > yArchWallBot + eps;
-    const upA1 = yA1 > yArchWallBot + eps;
-    if (upA0 && upA1) {
-      archFacesL.push([
-        [xWellIn, yArchWallBot, p0.z],
-        [xWellIn, yA0, p0.z],
-        [xWellIn, yA1, p1.z],
-        [xWellIn, yArchWallBot, p1.z],
-      ]);
-    } else if (upA1) {
-      archFacesL.push([
-        [xWellIn, yArchWallBot, p0.z],
-        [xWellIn, yA1, p1.z],
-        [xWellIn, yArchWallBot, p1.z],
-      ]);
-    } else if (upA0) {
-      archFacesL.push([
-        [xWellIn, yArchWallBot, p0.z],
-        [xWellIn, yA0, p0.z],
-        [xWellIn, yArchWallBot, p1.z],
-      ]);
+    } else {
+      pushWheelWell(archFacesL, p0.z, p1.z, yA0, yA1, xInner, xInner, xSkin0, xSkin1, yWallBot);
     }
   }
 

@@ -29,6 +29,9 @@ import {
 
 export const r3 = (n: number) => Math.round(n * 1000) / 1000;
 
+/** 1 mm lattice snapped down. A sheet that must stay below another sheet uses this, never `r3`. */
+export const qDown = (n: number) => Math.floor(n * 1000 + 1e-9) / 1000;
+
 /** Station-grid unit, tied to the shared body-panel manufacturing gauge. */
 export const U = VEHICLE_GAUGE.bodyPanelThicknessM;
 
@@ -134,56 +137,55 @@ export function computePickupBedEnvelope(
   ];
 
   if (rearArch && z5 - z0 > 0.24) {
-    // Bottom face of `bed_tub_shell` sits at `rClear - tubT = rearArch.r + linerT + 0.009`,
-    // strictly clearing both the tire/arch cutout AND the `+4 mm + linerT` outer wheelhouse ceiling.
+    // Concentric with the hull wheel well (`hull.stations` cut `cz + r cos`).
+    // Sheet sits `tubT + linerT + 11 mm` outside that circle so the tub bottom
+    // clears the tire and the wheelhouse liner. Same z grid, no flat chord.
     const rClear = rearArch.r + tubT + linerT + 0.011;
-    const yTubTop = q(Math.max(yFloor, Math.min(railLipYAt(rearArch.cz) - 0.026, rearArch.cy + rClear)));
-    if (yTubTop > yFloor + 0.015) {
-      const dyTop = yTubTop - rearArch.cy;
-      const dyFloor = yFloor - rearArch.cy;
-      const rEff = Math.min(rClear, dyTop);
-      const alphaNom = THREE.MathUtils.degToRad(40);
-
-      const solveRampSide = (dMax: number): { dzTop: number; dzBot: number } => {
-        const dzBotNom = (rEff - dyFloor * Math.sin(alphaNom)) / Math.cos(alphaNom);
-        let alpha = alphaNom;
-        if (dzBotNom > dMax) {
-          const d = Math.hypot(dMax, dyFloor);
-          if (d > rEff + 1e-4) {
-            alpha = Math.acos(clamp(rEff / d, -0.999, 0.999)) + Math.atan2(dyFloor, dMax);
-            alpha = clamp(alpha, 0.08, alphaNom);
-          } else {
-            alpha = 0.08;
+    const yOnArch = (z: number): number => {
+      const dz = z - rearArch.cz;
+      const r2 = rClear * rClear - dz * dz;
+      if (r2 <= 1e-8) return yFloor;
+      const y = rearArch.cy + Math.sqrt(r2);
+      return q(Math.max(yFloor, Math.min(railLipYAt(z) - 0.026, y)));
+    };
+    // The angle the hull grid forgot: where the clearance circle meets the bed floor.
+    // Snap to the 1 mm lattice, and if a station is already on that millimeter, reuse it.
+    const dy = yFloor - rearArch.cy;
+    let zLo = z0;
+    let zHi = z5;
+    if (Math.abs(dy) < rClear - 1e-6) {
+      const dz = Math.sqrt(rClear * rClear - dy * dy);
+      const snap1mm = (z: number): number => {
+        const qz = q(Math.max(z0, Math.min(z5, z)));
+        let best = qz;
+        let bestD = 0.001;
+        for (const s of hull.stations) {
+          const sz = q(s);
+          const d = Math.abs(sz - qz);
+          if (d < bestD) {
+            best = sz;
+            bestD = d;
           }
         }
-        const cosA = Math.cos(alpha);
-        const sinA = Math.sin(alpha);
-        const dzTop = Math.max(0.02, (rEff - dyTop * sinA) / cosA);
-        const dzBot = Math.min(dMax, Math.max(dzTop + 0.022, (rEff - dyFloor * sinA) / cosA));
-        return { dzTop, dzBot };
+        return best;
       };
-
-      const rearLim = Math.max(0.05, rearArch.cz - (z0 + 0.024));
-      const frontLim = Math.max(0.05, z5 - 0.030 - rearArch.cz);
-      const rearRamp = solveRampSide(rearLim);
-      const frontRamp = solveRampSide(frontLim);
-
-      const zW0 = q(Math.max(z0 + 0.020, rearArch.cz - rearRamp.dzBot));
-      const zWT0 = q(Math.max(zW0 + 0.020, rearArch.cz - rearRamp.dzTop));
-      const zWT1 = q(Math.min(z5 - 0.045, Math.max(zWT0 + 0.030, rearArch.cz + frontRamp.dzTop)));
-      const zW1 = q(Math.min(z5 - 0.022, Math.max(zWT1 + 0.020, rearArch.cz + frontRamp.dzBot)));
-
-      if (z0 < zW0 - 1e-3 && zW0 < zWT0 - 1e-3 && zWT0 < zWT1 - 1e-3 && zWT1 < zW1 - 1e-3 && zW1 < z5 - 1e-3) {
-        stops = [
-          { z: z0, y: yFloor },
-          { z: zW0, y: yFloor },
-          { z: zWT0, y: yTubTop },
-          { z: zWT1, y: yTubTop },
-          { z: zW1, y: yFloor },
-          { z: z5, y: yFloor },
-        ];
-      }
+      zLo = snap1mm(rearArch.cz - dz);
+      zHi = snap1mm(rearArch.cz + dz);
+      if (zHi < zLo) [zLo, zHi] = [zHi, zLo];
     }
+    const zArch: number[] = [z0, zLo, zHi, z5];
+    for (const z of hull.stations) {
+      const qz = q(z);
+      if (qz > z0 && qz < z5) zArch.push(qz);
+    }
+    zArch.sort((a, b) => a - b);
+    const dedup: number[] = [];
+    for (const z of zArch) {
+      const qz = q(z);
+      if (dedup.length === 0 || qz - dedup[dedup.length - 1]! >= 0.001) dedup.push(qz);
+    }
+    const next = dedup.map((z) => ({ z, y: z <= zLo || z >= zHi ? yFloor : yOnArch(z) }));
+    if (next.some((s) => s.y > yFloor + 0.015)) stops = next;
   }
 
   const tubFloorYAt = (z: number): number => {
@@ -214,7 +216,8 @@ export function computePickupBedEnvelope(
     return stops[stops.length - 1]!.y - tubT;
   };
 
-  // Exact lower envelope across dihedral miter corners at zW0 / zW1 (`±tubT` longitudinal miter shift)
+  // Exact lower envelope across dihedral miter corners (`±tubT` longitudinal miter shift).
+  // Rear liner crown under the tub is `qDown(tubBottomYAt(z) - 1 mm)`.
   const tubBottomYAt = (z: number): number =>
     Math.min(rawTubBottomYAt(z), rawTubBottomYAt(z - tubT), rawTubBottomYAt(z + tubT));
 

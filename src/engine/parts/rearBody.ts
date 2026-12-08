@@ -51,7 +51,7 @@ function buildIndexedBedTubMesh(
       ),
     );
 
-    // 2. Left & Right outer floor / planar boxed wheel-tub ramps & flat top
+    // 2. Left & Right wheel-tub crown — same stations as the hull wheel well, not a flat lid
     faces.push(
       orientQuad(
         [
@@ -137,7 +137,7 @@ function buildIndexedBedTubMesh(
       );
     }
 
-    // 4. Full-length planar inner bed side walls at constant x = ±xWall (rear edge rakes parallel to tailgate inner skin)
+    // 4. Side walls share the crown's outboard edge so thickness is one lip, not two shells.
     const yRearLipEst = railLipYAt(a.z);
     const zTopA = i === 0 ? q(Math.min(b.z - 0.018, Math.max(a.z, tgInnerMaxZAt(yRearLipEst) + 0.0035))) : a.z;
     const yTopA = railLipYAt(zTopA);
