@@ -131,8 +131,8 @@ function buildUnifiedChassisStructures(
     const underBed = pickupBed != null && (p0.z + p1.z) * 0.5 < planes.zCabBack;
     const yOpen0 = r3(Math.min(g.beltY - wallT - 0.004, Math.max(ySill, up0 ? yEdge0 + 0.004 : ySill)));
     const yOpen1 = r3(Math.min(g.beltY - wallT - 0.004, Math.max(ySill, up1 ? yEdge1 + 0.004 : ySill)));
-    const yA0 = underBed && pickupBed ? qDown(pickupBed.tubBottomYAt(p0.z) - 0.001) : yOpen0;
-    const yA1 = underBed && pickupBed ? qDown(pickupBed.tubBottomYAt(p1.z) - 0.001) : yOpen1;
+    const yA0 = underBed && pickupBed ? qDown(Math.min(yOpen0, pickupBed.tubBottomYAt(p0.z)) - 0.004) : yOpen0;
+    const yA1 = underBed && pickupBed ? qDown(Math.min(yOpen1, pickupBed.tubBottomYAt(p1.z)) - 0.004) : yOpen1;
     // Rear liner starts outboard of the bed tub. Front liner owns the whole well.
     const xInner = underBed && pickupBed ? pickupBed.xLinerTuck : xWellIn;
     const rearArch = hull.arches.find((a) => a.cz < planes.zCabBack);

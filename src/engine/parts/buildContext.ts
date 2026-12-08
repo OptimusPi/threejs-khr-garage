@@ -217,7 +217,8 @@ export function computePickupBedEnvelope(
   };
 
   // Exact lower envelope across dihedral miter corners (`±tubT` longitudinal miter shift).
-  // Rear liner crown under the tub is `qDown(tubBottomYAt(z) - 1 mm)`.
+  // The rear liner crown is `qDown(min(bodyArch, tubBottomYAt(z)) - 4 mm)`.
+  // The seal test needs `whMaxY <= tubMinY - 0.0008`.
   const tubBottomYAt = (z: number): number =>
     Math.min(rawTubBottomYAt(z), rawTubBottomYAt(z - tubT), rawTubBottomYAt(z + tubT));
 
