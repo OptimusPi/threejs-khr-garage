@@ -164,6 +164,8 @@ function getWheelCapTexture(preset: WheelPresetId, rimRatio: number): THREE.Canv
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.userData.sharedWheelCache = true;
+  // Module cache owns this texture. Fiber dispose on wheel unmount must not free it.
+  tex.dispose = () => {};
   tex.needsUpdate = true;
   capCache.set(key, tex);
   return tex;
@@ -194,6 +196,7 @@ function getWheelTreadTexture(): THREE.CanvasTexture | null {
   tex.wrapT = THREE.ClampToEdgeWrapping;
   tex.repeat.set(3, 1);
   tex.userData.sharedWheelCache = true;
+  tex.dispose = () => {};
   treadCache = tex;
   return tex;
 }

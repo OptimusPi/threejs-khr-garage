@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import {
+  ATTACHED_PANEL_INTERACTION_GROUPS,
   assertSceneIdentityWorldScale,
   disposeKhrBundle,
   resolveBodyMassFromColliders,
@@ -217,6 +218,7 @@ export function rigToKhrBundle(rig: BuiltVehicleRig, consumeRigRoot = false): Kh
       staticFriction: VEHICLE_COL_PROPS.friction,
       dynamicFriction: VEHICLE_COL_PROPS.friction,
       restitution: VEHICLE_COL_PROPS.restitution,
+      collisionGroups: ATTACHED_PANEL_INTERACTION_GROUPS,
     };
 
     const connObj = objByName.get(j.connectedNodeName) ?? chassisTarget;
